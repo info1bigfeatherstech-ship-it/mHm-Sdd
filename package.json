@@ -15,10 +15,10 @@
     "start:dev": "cross-env NODE_ENV=development node index.js",
     "build": "npm install",
     "pm2:start": "pm2 start config/ecosystem.config.js --env production",
-    "pm2:stop": "pm2 stop ecommerce-api",
-    "pm2:restart": "pm2 restart ecommerce-api",
-    "pm2:reload": "pm2 reload ecommerce-api",
-    "pm2:logs": "pm2 logs ecommerce-api",
+    "pm2:stop": "pm2 stop mhm-api",
+    "pm2:restart": "pm2 restart mhm-api",
+    "pm2:reload": "pm2 reload mhm-api",
+    "pm2:logs": "pm2 logs mhm-api",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "dependencies": {
