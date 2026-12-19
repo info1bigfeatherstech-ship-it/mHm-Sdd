@@ -2335,7 +2335,12 @@ exports.shiprocketWebhook = async (req, res) => {
     try {
         const configuredToken = String(process.env.SHIPROCKET_WEBHOOK_TOKEN || '').trim();
         const incomingToken = String(req.headers['x-shiprocket-token'] || req.headers['x-webhook-token'] || '').trim();
-        if (configuredToken && incomingToken !== configuredToken) {
+        const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+        if (!configuredToken) {
+            if (isProduction) {
+                return respondOrderError(res, 503, 'SHIPROCKET_WEBHOOK_NOT_CONFIGURED', 'Shiprocket webhook is not configured');
+            }
+        } else if (!incomingToken || incomingToken !== configuredToken) {
             return respondOrderError(res, 401, 'SHIPROCKET_WEBHOOK_UNAUTHORIZED', 'Invalid Shiprocket webhook token');
         }
 

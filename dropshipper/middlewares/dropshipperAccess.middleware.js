@@ -25,13 +25,30 @@ function extractBearer(req) {
 async function isTokenBlacklisted(token) {
   try {
     const redis = redisManager.getRedisClient();
+    if (IS_PRODUCTION) {
+      if (!redis) {
+        const err = new Error('Authentication is temporarily unavailable');
+        err.code = 'AUTH_BLACKLIST_UNAVAILABLE';
+        err.statusCode = 503;
+        throw err;
+      }
+      const flagged = await redis.get(`bl_${token}`);
+      return Boolean(flagged);
+    }
     if (redis) {
       const flagged = await redis.get(`bl_${token}`);
       if (flagged) return true;
     } else if (tokenStore.has(token)) {
       return true;
     }
-  } catch {
+  } catch (err) {
+    if (err?.code === 'AUTH_BLACKLIST_UNAVAILABLE') throw err;
+    if (IS_PRODUCTION) {
+      const unavailable = new Error('Authentication is temporarily unavailable');
+      unavailable.code = 'AUTH_BLACKLIST_UNAVAILABLE';
+      unavailable.statusCode = 503;
+      throw unavailable;
+    }
     if (tokenStore.has(token)) return true;
   }
   return false;
@@ -115,8 +132,15 @@ async function requireDropshipperAuth(req, res, next) {
       return authError(res, 401, 'INVALID_DROPSHIPPER_TOKEN', 'Invalid dropshipper token');
     }
 
-    if (await isTokenBlacklisted(token)) {
-      return authError(res, 401, 'TOKEN_BLACKLISTED', 'Token is blacklisted');
+    try {
+      if (await isTokenBlacklisted(token)) {
+        return authError(res, 401, 'TOKEN_BLACKLISTED', 'Token is blacklisted');
+      }
+    } catch (blacklistErr) {
+      if (blacklistErr?.code === 'AUTH_BLACKLIST_UNAVAILABLE') {
+        return authError(res, 503, 'AUTH_BLACKLIST_UNAVAILABLE', 'Authentication is temporarily unavailable');
+      }
+      throw blacklistErr;
     }
 
     const dropshipper = await Dropshipper.findById(decoded.id);

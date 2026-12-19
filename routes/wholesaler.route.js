@@ -18,8 +18,11 @@ const {
   buildNotifyOwnerPayload,
   buildNotifyApplicantPayload,
   getOwnerReviewPage,
-  postOwnerReviewDecision
+  postOwnerReviewDecision,
+  startWholesalerOnboardingResume,
+  verifyWholesalerOnboardingResume
 } = require('../controllers/wholesaler.controller');
+const { requireWholesalerOnboardingToken } = require('../middlewares/wholesaler-onboarding.middleware');
 
 const router = express.Router();
 
@@ -74,8 +77,9 @@ router.post(
 router.post(
   '/complete-details',
   uploadWholesalerProofs,
+  requireWholesalerOnboardingToken,
   [
-    body('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required'),
+    body('mobileNumber').optional({ checkFalsy: true }).trim(),
     body('permanentAddress').trim().notEmpty().withMessage('permanentAddress is required'),
     body('businessAddress').trim().notEmpty().withMessage('businessAddress is required'),
     body('deliveryAddress').trim().notEmpty().withMessage('deliveryAddress is required'),
@@ -97,22 +101,40 @@ router.post(
   completeWholesalerDetails
 );
 
+router.post(
+  '/onboarding/resume',
+  [body('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required')],
+  startWholesalerOnboardingResume
+);
+
+router.post(
+  '/onboarding/resume/verify',
+  [
+    body('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required'),
+    body('otp').trim().notEmpty().withMessage('otp is required')
+  ],
+  verifyWholesalerOnboardingResume
+);
+
 router.get(
   '/onboarding-status',
-  [query('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required')],
+  requireWholesalerOnboardingToken,
+  [query('mobileNumber').optional({ checkFalsy: true }).trim()],
   getWholesalerOnboardingStatus
 );
 
 router.post(
   '/activate/payment-order',
-  [body('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required')],
+  requireWholesalerOnboardingToken,
+  [body('mobileNumber').optional({ checkFalsy: true }).trim()],
   createWholesalerRegistrationPaymentOrder
 );
 
 router.post(
   '/activate/payment-verify',
+  requireWholesalerOnboardingToken,
   [
-    body('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required'),
+    body('mobileNumber').optional({ checkFalsy: true }).trim(),
     body('razorpay_order_id').trim().notEmpty().withMessage('razorpay_order_id is required'),
     body('razorpay_payment_id').trim().notEmpty().withMessage('razorpay_payment_id is required'),
     body('razorpay_signature').trim().notEmpty().withMessage('razorpay_signature is required')
@@ -122,14 +144,16 @@ router.post(
 
 router.post(
   '/activate/send-otp',
-  [body('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required')],
+  requireWholesalerOnboardingToken,
+  [body('mobileNumber').optional({ checkFalsy: true }).trim()],
   sendWholesalerActivationOtp
 );
 
 router.post(
   '/activate/verify',
+  requireWholesalerOnboardingToken,
   [
-    body('mobileNumber').trim().notEmpty().withMessage('mobileNumber is required'),
+    body('mobileNumber').optional({ checkFalsy: true }).trim(),
     body('otp').trim().notEmpty().withMessage('otp is required'),
     body('password').isLength({ min: 6 }).withMessage('password must be at least 6 characters')
   ],

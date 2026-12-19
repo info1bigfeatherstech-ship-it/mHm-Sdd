@@ -10,7 +10,7 @@ const categoryController = require('../controllers/category.controller');
 // must list categories (storefront + Vite proxy use either path).
 router.get('/', categoryController.getAllCategories);
 router.get('/categories', categoryController.getAllCategories);
-router.get('/admin/categories',  categoryController.getAdminAllCategories);
+router.get('/admin/categories', verifyToken, authorizeRoles('admin', 'product_manager'), categoryController.getAdminAllCategories);
 router.get('/categories/:id', categoryController.getCategoryById);
 
 // Admin routes for reordering and visibility

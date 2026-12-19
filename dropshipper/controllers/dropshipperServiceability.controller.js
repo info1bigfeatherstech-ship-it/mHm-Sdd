@@ -55,10 +55,15 @@ exports.checkServiceability = async (req, res) => {
     return res.status(200).json({
       success: true,
       serviceable: quote.isDeliverable,
+      isDeliverable: quote.isDeliverable,
       warehousePincode: warehousePincode || null,
       customerPincode,
       paymentMode: 'prepaid',
-      delivery: quote
+      estimatedDays: quote.estimatedDays,
+      deliveryCharges: quote.deliveryCharges,
+      shippingProvider: quote.shippingProvider,
+      delivery: quote,
+      quotes: { prepaid: quote }
     });
   } catch (error) {
     const status = error.statusCode || 500;

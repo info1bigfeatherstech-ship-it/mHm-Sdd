@@ -408,6 +408,12 @@ exports.createOrder = async (req, res) => {
           id: rzOrder.id,
           amount: rzOrder.amount,
           currency: rzOrder.currency
+        },
+        razorpay: {
+          keyId: String(process.env.RAZORPAY_KEY_ID || '').trim(),
+          orderId: rzOrder.id,
+          amount: rzOrder.amount,
+          currency: rzOrder.currency
         }
       },
       201
@@ -619,6 +625,11 @@ exports.listOrders = async (req, res) => {
     ]);
 
     return ok(res, {
+      orders,
+      items: orders,
+      total,
+      page,
+      limit,
       data: {
         orders,
         items: orders,

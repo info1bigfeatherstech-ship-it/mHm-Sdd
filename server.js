@@ -63,6 +63,8 @@ const adminOosInquiryRoutes = require('./routes/admin-out-of-stock-inquiry.route
 const oosInquiryPublicRoutes = require('./routes/out-of-stock-inquiry.public.route');
 const giftEnquiryPublicRoutes = require('./routes/corporate-gift-enquiry.public.route');
 const adminGiftEnquiryRoutes = require('./routes/admin-corporate-gift-enquiry.route');
+const supportTicketPublicRoutes = require('./routes/support-ticket.public.route');
+const adminSupportTicketRoutes = require('./routes/admin-support-ticket.route');
 const userNotificationRoutes = require('./routes/user-notification.route');
 const staffRoutes = require('./routes/staff.route');
 const orderRoutes = require('./routes/orders.route');
@@ -225,10 +227,21 @@ function validateStartupConfig() {
       warnings.push('RAZORPAY_KEY_ID is a TEST key in production; real payments will not work.');
     }
     if (!webhookSecret) {
-      warnings.push('RAZORPAY_WEBHOOK_SECRET missing; webhook signature verification cannot be enforced.');
+      errors.push('RAZORPAY_WEBHOOK_SECRET is required in production');
     }
     if (demoMockShippingEnabled) {
-      warnings.push('ALLOW_DEMO_MOCK_SHIPPING is enabled in production; disable it.');
+      errors.push('ALLOW_DEMO_MOCK_SHIPPING must be disabled in production');
+    }
+    if (String(process.env.ALLOW_CHECKOUT_DEMO_MOCK || '').trim().toLowerCase() === 'true') {
+      errors.push('ALLOW_CHECKOUT_DEMO_MOCK must be disabled in production');
+    }
+    const shiprocketEnabled = String(process.env.SHIPROCKET_ENABLED || '').toLowerCase() === 'true';
+    if (shiprocketEnabled && !String(process.env.SHIPROCKET_WEBHOOK_TOKEN || '').trim()) {
+      errors.push('SHIPROCKET_WEBHOOK_TOKEN is required in production when Shiprocket is enabled');
+    }
+    const shipmozoEnabled = String(process.env.SHIPMOZO_ENABLED || '').toLowerCase() === 'true';
+    if (shipmozoEnabled && !String(process.env.SHIPMOZO_WEBHOOK_TOKEN || '').trim()) {
+      errors.push('SHIPMOZO_WEBHOOK_TOKEN is required in production when Shipmozo is enabled');
     }
   }
 
@@ -535,6 +548,7 @@ app.use('/api/auth/google', limiters.sensitive);
 app.use('/api/auth/forgot-password', limiters.sensitive);
 app.use('/api/auth/change-password', limiters.sensitive);
 app.use('/api/wholesaler/request', limiters.sensitive);
+app.use('/api/wholesaler/onboarding/resume', limiters.sensitive);
 app.use('/api/wholesaler/activate/send-otp', limiters.sensitive);
 app.use('/api/wholesaler/activate/verify', limiters.sensitive);
 app.use('/api/wholesaler/owner-review', limiters.sensitive);
@@ -543,6 +557,7 @@ app.use('/api/dropshipper/auth/register', limiters.sensitive);
 app.use('/api/dropshipper/auth/activate', limiters.sensitive);
 app.use('/api/oos-inquiries', limiters.sensitive);
 app.use('/api/gift-enquiries', limiters.sensitive);
+app.use('/api/support-tickets', limiters.sensitive);
 
 // Orders: dedicated bucket (the `sensitive` cap blocked normal My Orders flow).
 app.use('/api/orders', limiters.orders);
@@ -784,6 +799,7 @@ app.use('/api/admin/same-day-delivery', sameDayAdminRoutes);
 app.use('/api/admin/rto', adminRtoRoutes);
 app.use('/api/admin/oos-inquiries', adminOosInquiryRoutes);
 app.use('/api/admin/gift-enquiries', adminGiftEnquiryRoutes);
+app.use('/api/admin/support-tickets', adminSupportTicketRoutes);
 app.use('/api/admin/staff', staffRoutes);
 app.use('/api/orders', orderRoutes);
 app.use('/api/checkout', checkoutRoutes);
@@ -804,6 +820,7 @@ app.use('/api/admin/dropshipper', adminDropshipperRoutes);
 app.use('/api/dropshipper', dropshipperRoutes);
 app.use('/api/oos-inquiries', oosInquiryPublicRoutes);
 app.use('/api/gift-enquiries', giftEnquiryPublicRoutes);
+app.use('/api/support-tickets', supportTicketPublicRoutes);
 
 // ============================================================================
 // Error Handling Middleware
@@ -901,7 +918,14 @@ async function startApplication() {
       logger.info('[Cache] Service ready', cacheService.getStats());
     } catch (error) {
       logger.error(`[Redis] Connection failed: ${error.message}`, { stack: error.stack });
+      if (IS_PRODUCTION) {
+        throw error;
+      }
       logger.warn('[Redis] Running without Redis cache - functionality may be limited');
+    }
+
+    if (IS_PRODUCTION && !redisManager.isReady()) {
+      throw new Error('Redis is required in production');
     }
 
     // Schedulers must only run on ONE process to avoid duplicate sweeps in

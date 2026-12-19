@@ -53,10 +53,27 @@ const verifyToken = async (req, res, next) => {
       });
     }
 
-    // Check blacklist (Redis when available; in-memory fallback for single-instance / Redis outage)
+    const isProduction = String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+    // Check blacklist (Redis when available; in-memory fallback only outside production)
     try {
       const redis = redisManager.getRedisClient();
-      if (redis) {
+      if (isProduction) {
+        if (!redis) {
+          return res.status(503).json({
+            success: false,
+            message: 'Authentication is temporarily unavailable',
+            code: 'AUTH_BLACKLIST_UNAVAILABLE'
+          });
+        }
+        const isBlacklisted = await redis.get(`bl_${token}`);
+        if (isBlacklisted) {
+          return res.status(401).json({ 
+            success: false, 
+            message: 'Token is blacklisted', 
+            code: 'TOKEN_BLACKLISTED' 
+          });
+        }
+      } else if (redis) {
         const isBlacklisted = await redis.get(`bl_${token}`);
         if (isBlacklisted) {
           return res.status(401).json({ 
@@ -73,6 +90,13 @@ const verifyToken = async (req, res, next) => {
         });
       }
     } catch (err) {
+      if (isProduction) {
+        return res.status(503).json({
+          success: false,
+          message: 'Authentication is temporarily unavailable',
+          code: 'AUTH_BLACKLIST_UNAVAILABLE'
+        });
+      }
       if (tokenStore.has(token)) {
         return res.status(401).json({ 
           success: false, 

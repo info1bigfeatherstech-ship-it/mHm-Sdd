@@ -122,6 +122,10 @@ const uploadBulkNewProductFiles = multer({
     } else {
       cb(new Error("Only CSV and ZIP files allowed"), false);
     }
+  },
+  limits: {
+    fileSize: 80 * 1024 * 1024,
+    files: 2
   }
 }).fields([
   { name: "csvFile", maxCount: 1 },

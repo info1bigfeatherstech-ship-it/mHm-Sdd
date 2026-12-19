@@ -259,6 +259,12 @@ exports.registerCreatePayment = async (req, res) => {
         amount: order.amount,
         currency: order.currency
       },
+      razorpay: {
+        keyId: String(process.env.RAZORPAY_KEY_ID || '').trim(),
+        orderId: order.id,
+        amount: order.amount,
+        currency: order.currency
+      },
       request: {
         id: request._id,
         paymentStatus: request.paymentStatus,

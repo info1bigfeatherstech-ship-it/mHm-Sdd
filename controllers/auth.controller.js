@@ -1070,6 +1070,7 @@ const resetPasswordDirect = async (req, res) => {
     user.passwordResetOTP = undefined;
     user.passwordResetOTPExpires = undefined;
     await user.save();
+    await refreshTokenSession.revokeAllSessions(user._id);
 
     await clearPasswordResetFindAttempts(user.phone);
 
@@ -1582,6 +1583,7 @@ const changePassword = async (req, res) => {
 
     user.password = newPassword;
     await user.save();
+    await refreshTokenSession.revokeAllSessions(user._id);
 
     return res.status(200).json({
       success: true,

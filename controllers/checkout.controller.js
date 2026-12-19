@@ -60,7 +60,7 @@ const respondCheckoutInputError = (res, status, code, message, extras = {}) =>
 
 function allowDemoMockShipping(req) {
   if (req.body?.demoMockShipping !== true) return false;
-  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_CHECKOUT_DEMO_MOCK !== 'true') {
+  if (process.env.NODE_ENV === 'production') {
     return false;
   }
   return true;

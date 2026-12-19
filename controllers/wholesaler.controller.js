@@ -14,6 +14,8 @@ const { optimizeProductImageBuffer } = require('../utils/cloudinaryHelper');
 const { deleteFromR2ByUrl } = require('../utils/r2Storage');
 const { getRefreshCookieOptions } = require('../utils/refreshCookieOptions');
 const refreshTokenSession = require('../services/refreshTokenSession.service');
+const redisManager = require('../config/redis.config');
+const { signWholesalerOnboardingToken } = require('../middlewares/wholesaler-onboarding.middleware');
 const {
   getWholesalerRegistrationFeeInr,
   hasCompletedWholesalerRegistrationPayment,
@@ -733,12 +735,14 @@ exports.submitWholesalerRequest = async (req, res) => {
 
     const requestDoc = await WholesalerDetails.create(createPayload);
     const flags = wholesalerOnboardingFlags(requestDoc);
+    const onboardingToken = signWholesalerOnboardingToken(requestDoc);
 
     return res.status(201).json({
       success: true,
       message: isLegacyFull
         ? 'Wholesaler request submitted successfully. Admin will notify the owner for review.'
         : 'Interest submitted successfully. Admin will notify the owner for review. After approval, complete business details to activate.',
+      onboardingToken,
       request: {
         id: requestDoc._id,
         status: requestDoc.status,
@@ -887,7 +891,9 @@ exports.getWholesalerOnboardingStatus = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Validation failed', errors: errors.array() });
     }
 
-    const mobileNumber = normalizePhone(req.query.mobileNumber || req.body?.mobileNumber);
+    const mobileNumber = normalizePhone(
+      req.wholesalerOnboarding?.mobileNumber || req.query.mobileNumber || req.body?.mobileNumber
+    );
     if (!/^\d{10}$/.test(mobileNumber)) {
       return res.status(400).json({ success: false, message: 'Valid 10-digit mobileNumber is required' });
     }
@@ -1957,5 +1963,183 @@ exports.verifyWholesalerActivationOtp = async (req, res) => {
     }
     console.error('Wholesaler activation verify failed:', error?.message || error);
     return authContractError(res, 500, 'WHOLESALER_ACTIVATION_VERIFY_FAILED', 'Error verifying activation OTP');
+  }
+};
+
+const resumeOtpMemory = new Map();
+
+async function storeWholesalerResumeOtp(mobileNumber, otpHash) {
+  const payload = JSON.stringify({ hash: otpHash, attempts: 0 });
+  const redis = redisManager.getRedisClient();
+  if (redis) {
+    await redis.set(`wholesaler_onboard_otp:${mobileNumber}`, payload, { PX: OTP_TTL_MS });
+    return;
+  }
+  if (String(process.env.NODE_ENV || '').toLowerCase() === 'production') {
+    throw new Error('Redis is required to resume wholesaler onboarding');
+  }
+  resumeOtpMemory.set(mobileNumber, { hash: otpHash, attempts: 0, expiresAt: Date.now() + OTP_TTL_MS });
+}
+
+async function readWholesalerResumeOtp(mobileNumber) {
+  const redis = redisManager.getRedisClient();
+  if (redis) {
+    const raw = await redis.get(`wholesaler_onboard_otp:${mobileNumber}`);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  const entry = resumeOtpMemory.get(mobileNumber);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    resumeOtpMemory.delete(mobileNumber);
+    return null;
+  }
+  return entry;
+}
+
+async function writeWholesalerResumeOtp(mobileNumber, entry) {
+  const redis = redisManager.getRedisClient();
+  if (redis) {
+    const ttl = await redis.pTTL(`wholesaler_onboard_otp:${mobileNumber}`);
+    await redis.set(`wholesaler_onboard_otp:${mobileNumber}`, JSON.stringify(entry), {
+      PX: ttl > 0 ? ttl : OTP_TTL_MS
+    });
+    return;
+  }
+  resumeOtpMemory.set(mobileNumber, { ...entry, expiresAt: Date.now() + OTP_TTL_MS });
+}
+
+async function clearWholesalerResumeOtp(mobileNumber) {
+  const redis = redisManager.getRedisClient();
+  if (redis) {
+    await redis.del(`wholesaler_onboard_otp:${mobileNumber}`);
+  }
+  resumeOtpMemory.delete(mobileNumber);
+}
+
+exports.startWholesalerOnboardingResume = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, message: 'Validation failed', errors: errors.array() });
+    }
+
+    const mobileNumber = normalizePhone(req.body.mobileNumber);
+    if (!/^\d{10}$/.test(mobileNumber)) {
+      return res.status(400).json({ success: false, message: 'Valid 10-digit mobileNumber is required' });
+    }
+
+    const doc = await WholesalerDetails.findOne({
+      mobileNumber,
+      status: { $in: ['pending', 'approved', 'rejected', 'activated'] }
+    }).sort({ updatedAt: -1 });
+
+    if (doc) {
+      const otp = generateOTP();
+      await storeWholesalerResumeOtp(mobileNumber, hashString(otp));
+      try {
+        await deliverOtpFor({
+          phone: doc.mobileNumber,
+          email: doc.email,
+          otp,
+          purpose: 'wholesaler_onboarding_resume'
+        });
+      } catch (deliverErr) {
+        console.error('Wholesaler onboarding resume OTP delivery failed:', deliverErr?.message || deliverErr);
+        return res.status(502).json({
+          success: false,
+          code: 'ONBOARDING_RESUME_OTP_SEND_FAILED',
+          message: 'Could not send onboarding OTP. Please try again.'
+        });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'If a wholesaler request exists for this mobile number, an OTP has been sent.'
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Error starting wholesaler onboarding resume',
+      error: error.message
+    });
+  }
+};
+
+exports.verifyWholesalerOnboardingResume = async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, message: 'Validation failed', errors: errors.array() });
+    }
+
+    const mobileNumber = normalizePhone(req.body.mobileNumber);
+    const otp = String(req.body.otp || '').trim();
+    if (!/^\d{10}$/.test(mobileNumber) || !otp) {
+      return res.status(400).json({ success: false, message: 'mobileNumber and otp are required' });
+    }
+
+    const stored = await readWholesalerResumeOtp(mobileNumber);
+    if (!stored?.hash) {
+      return res.status(400).json({
+        success: false,
+        code: 'ONBOARDING_RESUME_OTP_INVALID',
+        message: 'OTP is invalid or expired'
+      });
+    }
+
+    if ((stored.attempts || 0) >= MAX_OTP_ATTEMPTS) {
+      await clearWholesalerResumeOtp(mobileNumber);
+      return res.status(429).json({
+        success: false,
+        code: 'ONBOARDING_RESUME_OTP_LOCKED',
+        message: 'Too many invalid OTP attempts. Request a new OTP.'
+      });
+    }
+
+    if (stored.hash !== hashString(otp)) {
+      stored.attempts = (stored.attempts || 0) + 1;
+      await writeWholesalerResumeOtp(mobileNumber, stored);
+      return res.status(400).json({
+        success: false,
+        code: 'ONBOARDING_RESUME_OTP_INVALID',
+        message: 'OTP is invalid or expired'
+      });
+    }
+
+    const doc = await WholesalerDetails.findOne({
+      mobileNumber,
+      status: { $in: ['pending', 'approved', 'rejected', 'activated'] }
+    }).sort({ updatedAt: -1 });
+
+    if (!doc) {
+      await clearWholesalerResumeOtp(mobileNumber);
+      return res.status(404).json({
+        success: false,
+        code: 'WHOLESALER_REQUEST_NOT_FOUND',
+        message: 'No wholesaler request found for this mobile number'
+      });
+    }
+
+    await clearWholesalerResumeOtp(mobileNumber);
+    return res.status(200).json({
+      success: true,
+      onboardingToken: signWholesalerOnboardingToken(doc),
+      request: {
+        id: doc._id,
+        status: doc.status,
+        mobileNumber: doc.mobileNumber
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Error verifying wholesaler onboarding resume',
+      error: error.message
+    });
   }
 };

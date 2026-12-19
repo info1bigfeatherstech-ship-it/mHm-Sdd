@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Product = require('../../models/Product');
 const { buildListedDropshipProductMatch, isListedDropshipVariant, getDropshipBase } = require('../utils/dropshipCatalog');
 const {
@@ -49,6 +50,12 @@ exports.listCatalogProducts = async (req, res) => {
     const products = rows.map((p) => serializeDropshipProduct(p, { listedOnly: true }));
 
     return ok(res, {
+      products,
+      items: products,
+      total,
+      page,
+      limit,
+      pages: Math.ceil(total / limit) || 1,
       data: {
         products,
         items: products,
@@ -69,7 +76,10 @@ exports.getCatalogProduct = async (req, res) => {
     const slug = String(req.params.slug || '').trim();
     if (!slug) return fail(res, 400, 'SLUG_REQUIRED', 'slug is required');
 
-    const product = await Product.findOne({ slug })
+    const lookup = mongoose.Types.ObjectId.isValid(slug) && /^[a-fA-F0-9]{24}$/.test(slug)
+      ? { $or: [{ slug }, { _id: slug }] }
+      : { slug };
+    const product = await Product.findOne(lookup)
       .populate('category', 'name slug title')
       .lean({ virtuals: true });
 

@@ -127,7 +127,8 @@ function verifyShipmozoWebhookAuth(req) {
   const configured = String(process.env.SHIPMOZO_WEBHOOK_TOKEN || '').trim();
   if (!configured) {
     if (String(process.env.NODE_ENV || '').toLowerCase() === 'production') {
-      logger.warn('[shipmozoWebhook] SHIPMOZO_WEBHOOK_TOKEN is not set — webhook is open');
+      logger.warn('[shipmozoWebhook] SHIPMOZO_WEBHOOK_TOKEN is not set — webhook rejected');
+      return { ok: false, code: 'SHIPMOZO_WEBHOOK_NOT_CONFIGURED', message: 'Shipmozo webhook is not configured' };
     }
     return { ok: true, skipped: true };
   }

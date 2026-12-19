@@ -15,6 +15,7 @@ const unzipper = require('unzipper');
 const path = require('path');
 const axios = require('axios');
 const AdmZip = require("adm-zip");
+const { extractZipSafely } = require("../utils/safeZipExtract");
 const { Parser } = require("json2csv");   //  ADD THIS
 const { generateSEOData } = require("../utils/seoUtils");
 const {
@@ -3407,7 +3408,7 @@ const bulkUploadNewProductsWithImages = async (req, res) => {
 
     // Extract ZIP
     const zip = new AdmZip(zipPath);
-    zip.extractAllTo(extractPath, true);
+    extractZipSafely(zip, extractPath);
 
     // Resolve the actual content root. Auto-descends through single-folder
     // wrappers and ignores OS junk like __MACOSX/ and .DS_Store so that
@@ -3955,9 +3956,10 @@ const bulkUploadNewProductsWithImages = async (req, res) => {
       fs.rmSync(extractPath, { recursive: true, force: true });
     }
     
-    return res.status(500).json({
+    const zipStatus = error.code === 'ZIP_SLIP_BLOCKED' || error.code === 'ZIP_TOO_MANY_ENTRIES' || error.code === 'ZIP_TOO_LARGE' ? 400 : 500;
+    return res.status(zipStatus).json({
       success: false,
-      message: "Bulk upload failed",
+      message: zipStatus === 400 ? error.message : "Bulk upload failed",
       error: error.message
     });
   }
@@ -4060,7 +4062,7 @@ const previewBulkUpload = async (req, res) => {
       fs.mkdirSync(extractPath, { recursive: true });
       
       const zip = new AdmZip(zipPath);
-      zip.extractAllTo(extractPath, true);
+      extractZipSafely(zip, extractPath);
 
       // Same content-root resolution as the live import — see resolveZipContentRoot.
       rootFolder = resolveZipContentRoot(extractPath);
@@ -4472,9 +4474,10 @@ const previewBulkUpload = async (req, res) => {
       try { fs.rmSync(extractPath, { recursive: true, force: true }); } catch(e) {}
     }
     
-    return res.status(500).json({
+    const zipStatus = error.code === 'ZIP_SLIP_BLOCKED' || error.code === 'ZIP_TOO_MANY_ENTRIES' || error.code === 'ZIP_TOO_LARGE' ? 400 : 500;
+    return res.status(zipStatus).json({
       success: false,
-      message: "Failed to preview upload",
+      message: zipStatus === 400 ? error.message : "Failed to preview upload",
       error: error.message
     });
   }
