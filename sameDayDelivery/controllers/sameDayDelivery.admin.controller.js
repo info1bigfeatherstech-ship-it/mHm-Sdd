@@ -17,6 +17,7 @@ const {
   editSameDayItems,
 } = require('../services/sameDayOrderAdmin.service');
 const { resolveDateRange } = require('../../services/adminOrderDashboard.service');
+const { omitRevenueFromTotals } = require('../../utils/adminRevenueAccess');
 
 function sendError(res, err, fallback) {
   const status = err.statusCode && Number.isFinite(err.statusCode) ? err.statusCode : 500;
@@ -105,12 +106,12 @@ exports.getOrdersSummary = async (req, res) => {
           to: range.to ? range.to.toISOString() : null,
           preset: range.presetLabel,
         },
-        totals: {
+        totals: omitRevenueFromTotals({
           totalOrders: summary.totalOrders,
           totalRevenueInr: summary.totalRevenueInr,
           totalPendingOrders: summary.totalPendingOrders,
           totalCompletedOrders: summary.totalCompletedOrders,
-        },
+        }, req),
         countsByTab: summary.countsByTab,
       },
     });

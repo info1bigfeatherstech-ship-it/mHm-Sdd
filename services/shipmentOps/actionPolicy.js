@@ -36,7 +36,10 @@ function isPostConfirmOrderStatus(orderStatus) {
  * @param {Record<string, boolean>} caps
  */
 function resolvePrimaryActionKey(caps) {
-  // Shiprocket panel flow: after manifest exists, label is the next primary step.
+  // After manifest exists, download it first; label is the next step after that.
+  if (caps.downloadManifest && !caps.downloadLabel) {
+    return ACTION_KEYS.downloadManifest;
+  }
   if (caps.downloadLabel && caps.downloadManifest) {
     return ACTION_KEYS.downloadLabel;
   }
@@ -171,7 +174,13 @@ function buildActionPolicy({ opsState, order, fulfillmentPaymentGate, canConfirm
         caps.cancelShipment = shipmozoReady && gateOk && !terminal && !inTransit;
       } else {
         caps.generateManifest =
-          awb && shipmentId && providerSignalsValid && !terminal && !inTransit && st !== 'delivered';
+          awb &&
+          shipmentId &&
+          providerSignalsValid &&
+          !terminal &&
+          !inTransit &&
+          st !== 'delivered' &&
+          !(artifactsValid && Boolean(si.manifestUrl));
         caps.downloadManifest = awb && shipmentId && artifactsValid && Boolean(si.manifestUrl) && !terminal;
         caps.downloadLabel =
           awb && shipmentId && artifactsValid && Boolean(si.manifestUrl) && !terminal;
@@ -193,7 +202,13 @@ function buildActionPolicy({ opsState, order, fulfillmentPaymentGate, canConfirm
       } else {
         caps.downloadManifest = awb && shipmentId && artifactsValid && Boolean(si.manifestUrl) && !terminal;
         caps.downloadLabel = awb && shipmentId && artifactsValid && !terminal;
-        caps.generateManifest = awb && shipmentId && providerSignalsValid && !terminal && !inTransit;
+        caps.generateManifest =
+          awb &&
+          shipmentId &&
+          providerSignalsValid &&
+          !terminal &&
+          !inTransit &&
+          !(artifactsValid && Boolean(si.manifestUrl));
         caps.syncShiprocket = shiprocket && !terminal;
         caps.refreshTracking = awb;
         caps.track = awb;

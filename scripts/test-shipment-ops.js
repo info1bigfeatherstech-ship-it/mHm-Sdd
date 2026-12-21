@@ -333,6 +333,32 @@ function testActiveAwbPickupScheduledDoesNotReset() {
   assert.strictEqual(built.reset, false);
 }
 
+function testDownloadManifestPrimaryUntilDownloaded() {
+  const order = {
+    orderStatus: 'processing',
+    shipmentInfo: {
+      awbCode: '14112362507328',
+      shipmentId: '1346591722',
+      shiprocketOrderId: '1350319109',
+      courier: 'Xpressbees Surface',
+      pickupDate: '2026-06-02',
+      pickupScheduledAt: new Date('2026-06-01'),
+      manifestUrl: 'https://example.com/manifest.pdf',
+      manifestDownloaded: false,
+      fulfillmentManifestAwb: '14112362507328',
+      providerStatus: 'Pickup Generated',
+      providerSnapshot: { pickupScheduled: true, statusLabel: 'PICKUP SCHEDULED' }
+    }
+  };
+  const view = buildShipmentOpsView(order, {
+    fulfillmentPaymentGate: { ok: true, reason: 'paid' }
+  });
+  assert.strictEqual(view.actionCapabilities.generateManifest, false);
+  assert.strictEqual(view.actionCapabilities.downloadManifest, true);
+  assert.strictEqual(view.actionCapabilities.downloadLabel, false);
+  assert.strictEqual(view.primaryAction, 'downloadManifest');
+}
+
 function testLabelPrimaryWhenManifestReady() {
   const order = {
     orderStatus: 'processing',
@@ -655,6 +681,7 @@ function run() {
   testStalePickupScheduledWithoutAwbTriggersReset();
   testReadyToShipProcessingAllowsShipNow();
   testActiveAwbPickupScheduledDoesNotReset();
+  testDownloadManifestPrimaryUntilDownloaded();
   testLabelPrimaryWhenManifestReady();
   testStaleArtifactsInvalidatesState();
   testLegacyLabelUrlWithoutAwbTagStillAllowsLabelDownload();

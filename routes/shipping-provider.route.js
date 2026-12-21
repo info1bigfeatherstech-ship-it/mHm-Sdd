@@ -6,62 +6,64 @@ const { requireAdminStorefrontScope } = require('../middlewares/admin-storefront
 const shippingProviderSettingsController = require('../controllers/shipping-provider-settings.controller');
 const { uploadLabelLogoFile } = require('../middlewares/upload.middleware');
 
-/** Admin + order_manager may view/update active partner + warehouse/pin (keys stay in env). */
-const shippingSettingsStaff = [verifyToken, authorizeRoles('admin', 'order_manager')];
-const storefrontScopedStaff = [...shippingSettingsStaff, requireAdminStorefrontScope];
+/** Admin + order_manager may read shipping settings used by order fulfillment. Writes stay admin-only. */
+const shippingSettingsReaders = [verifyToken, authorizeRoles('admin', 'order_manager')];
+const shippingSettingsWriters = [verifyToken, authorizeRoles('admin')];
+const storefrontScopedReaders = [...shippingSettingsReaders, requireAdminStorefrontScope];
+const storefrontScopedWriters = [...shippingSettingsWriters, requireAdminStorefrontScope];
 
 router.get(
   '/admin/settings',
-  ...shippingSettingsStaff,
+  ...shippingSettingsReaders,
   shippingProviderSettingsController.getAdminShippingProviderSettings
 );
 
 router.put(
   '/admin/settings',
-  ...shippingSettingsStaff,
+  ...shippingSettingsWriters,
   shippingProviderSettingsController.updateAdminShippingProviderSettings
 );
 
 router.get(
   '/admin/shipmozo/warehouses',
-  ...shippingSettingsStaff,
+  ...shippingSettingsWriters,
   shippingProviderSettingsController.listShipmozoWarehouses
 );
 
 router.post(
   '/admin/shipmozo/test',
-  ...shippingSettingsStaff,
+  ...shippingSettingsWriters,
   shippingProviderSettingsController.testShipmozoConnection
 );
 
 router.get(
   '/admin/shipmozo-label-settings',
-  ...storefrontScopedStaff,
+  ...storefrontScopedReaders,
   shippingProviderSettingsController.getShipmozoLabelSettings
 );
 
 router.put(
   '/admin/shipmozo-label-settings',
-  ...storefrontScopedStaff,
+  ...storefrontScopedWriters,
   shippingProviderSettingsController.updateShipmozoLabelSettings
 );
 
 router.post(
   '/admin/shipmozo-label-settings/preview',
-  ...storefrontScopedStaff,
+  ...storefrontScopedWriters,
   shippingProviderSettingsController.previewShipmozoLabelSettings
 );
 
 router.post(
   '/admin/shipmozo-label-settings/logo',
-  ...storefrontScopedStaff,
+  ...storefrontScopedWriters,
   uploadLabelLogoFile,
   shippingProviderSettingsController.uploadShipmozoLabelLogo
 );
 
 router.delete(
   '/admin/shipmozo-label-settings/logo',
-  ...storefrontScopedStaff,
+  ...storefrontScopedWriters,
   shippingProviderSettingsController.removeShipmozoLabelLogo
 );
 

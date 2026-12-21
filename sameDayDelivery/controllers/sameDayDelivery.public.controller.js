@@ -93,6 +93,23 @@ exports.quoteSameDay = async (req, res) => {
 
 exports.confirmSameDay = async (req, res) => {
   try {
+    const requestedMethod = String(req.body?.paymentMethod || 'online').trim().toLowerCase();
+    const requestedPlan = String(
+      req.body?.paymentPlan || req.body?.onlinePaymentMode || 'full'
+    )
+      .trim()
+      .toLowerCase();
+    if (
+      (requestedMethod && requestedMethod !== 'online' && requestedMethod !== 'prepaid') ||
+      (requestedPlan && requestedPlan !== 'full')
+    ) {
+      return res.status(400).json({
+        success: false,
+        code: 'SAME_DAY_ONLINE_FULL_ONLY',
+        message: 'Same day delivery requires full online payment.',
+      });
+    }
+
     const result = await confirmSameDayCheckout({
       userId: req.userId,
       storefront: req.storefront || 'ecomm',

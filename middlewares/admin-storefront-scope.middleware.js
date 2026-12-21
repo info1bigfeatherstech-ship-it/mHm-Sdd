@@ -99,7 +99,8 @@ function _enforceAdminStorefrontScope(req, res, next, options = {}) {
                       'product_manager',
                       'order_manager',
                       'marketing_manager',
-                      'inventory_manager'
+                      'inventory_manager',
+                      'packing_viewer'
                     ]
                   }
                 }

@@ -9,13 +9,16 @@ const { requireStrictAdminStorefrontScope } = require('../middlewares/admin-stor
 const adminOrdersController = require('../controllers/admin-orders.controller');
 
 router.use(verifyToken);
-router.use(authorizeRoles('admin', 'order_manager'));
 router.use(requireStrictAdminStorefrontScope);
 
-router.get('/summary', adminOrdersController.getDashboardSummary);
-router.post('/auto-sync-statuses', adminOrdersController.autoSyncOrderStatuses);
-router.get('/', adminOrdersController.getOrdersList);
-/** Full detail — must stay after /summary so "summary" is never treated as orderId. */
-router.get('/:orderId', adminOrdersController.getOrderDetail);
+const orderReaders = authorizeRoles('admin', 'order_manager', 'packing_viewer');
+const orderManagers = authorizeRoles('admin', 'order_manager');
+
+router.get('/summary', orderReaders, adminOrdersController.getDashboardSummary);
+router.get('/report', orderManagers, adminOrdersController.exportOrdersReport);
+router.post('/auto-sync-statuses', orderManagers, adminOrdersController.autoSyncOrderStatuses);
+router.get('/', orderReaders, adminOrdersController.getOrdersList);
+/** Full detail — must stay after /summary and /report so those paths are never treated as orderId. */
+router.get('/:orderId', orderReaders, adminOrdersController.getOrderDetail);
 
 module.exports = router;

@@ -546,6 +546,8 @@ function mapOrderRow(order) {
     orderStatus: o.orderStatus,
     shippingProvider: resolveOrderShippingProvider(o),
     shippingSpeed: o.shippingSpeed || 'standard',
+    fulfillmentMode: o.fulfillmentMode || 'standard',
+    isSameDayOrder: String(o.fulfillmentMode || '').toLowerCase() === 'same_day',
     etaLabel: o.shippingSnapshot?.etaLabel || null,
     fulfillmentLabel: fulfillmentLabelForAdminListRow(o.orderStatus, si.providerStatus, bucketKey, o),
     fulfillmentBucket: bucketKey,

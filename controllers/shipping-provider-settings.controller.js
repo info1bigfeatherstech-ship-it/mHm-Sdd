@@ -132,10 +132,15 @@ exports.getShipmozoLabelSettings = async (req, res) => {
     const storefront = resolveSettingsStorefront(req);
     const data = await shipmozoLabelSettingsService.getPublicSettings(storefront);
     const warehouseSf = shipmozoLabelSettingsService.resolveWarehouseStorefront(storefront);
-    const pickup = await resolvePickupWarehouse(warehouseSf, data.settings?.pickup?.sellerName);
+    const provider = await shippingProviderSettingsService.getActiveProviderForNewOrders(warehouseSf);
+    const pickup = await resolvePickupWarehouse(warehouseSf, data.settings?.pickup?.sellerName, provider);
     data.pickupIdentity = {
       name: pickup?.name || '',
-      source: pickup?.source || 'env'
+      source: pickup?.source || 'env',
+      provider: pickup?.provider || provider || null,
+      lines: Array.isArray(pickup?.lines) ? pickup.lines : [],
+      phone: pickup?.phone || '',
+      pincode: pickup?.pincode || ''
     };
     return res.json({ success: true, data });
   } catch (error) {
@@ -153,10 +158,15 @@ exports.updateShipmozoLabelSettings = async (req, res) => {
     const patch = req.body?.settings && typeof req.body.settings === 'object' ? req.body.settings : req.body;
     const data = await shipmozoLabelSettingsService.saveSettings(storefront, patch, req.userId || null);
     const warehouseSf = shipmozoLabelSettingsService.resolveWarehouseStorefront(storefront);
-    const pickup = await resolvePickupWarehouse(warehouseSf, data.settings?.pickup?.sellerName);
+    const provider = await shippingProviderSettingsService.getActiveProviderForNewOrders(warehouseSf);
+    const pickup = await resolvePickupWarehouse(warehouseSf, data.settings?.pickup?.sellerName, provider);
     data.pickupIdentity = {
       name: pickup?.name || '',
-      source: pickup?.source || 'env'
+      source: pickup?.source || 'env',
+      provider: pickup?.provider || provider || null,
+      lines: Array.isArray(pickup?.lines) ? pickup.lines : [],
+      phone: pickup?.phone || '',
+      pincode: pickup?.pincode || ''
     };
     return res.json({
       success: true,
@@ -184,7 +194,8 @@ exports.previewShipmozoLabelSettings = async (req, res) => {
     const vm = buildSampleViewModel(settings, storefront);
     try {
       const warehouseSf = shipmozoLabelSettingsService.resolveWarehouseStorefront(storefront);
-      const pickup = await resolvePickupWarehouse(warehouseSf, settings.pickup?.sellerName);
+      const provider = await shippingProviderSettingsService.getActiveProviderForNewOrders(warehouseSf);
+      const pickup = await resolvePickupWarehouse(warehouseSf, settings.pickup?.sellerName, provider);
       if (pickup?.name) {
         vm.pickup = { ...vm.pickup, ...pickup };
         vm.rto = vm.pickup;
@@ -213,7 +224,8 @@ exports.uploadShipmozoLabelLogo = async (req, res) => {
       return jsonError(res, 400, 'LOGO_FILE_REQUIRED', 'Upload a logo image (PNG, JPG, or WebP, max 1 MB).');
     }
     const result = await uploadLabelLogo(storefront, req.file.buffer, req.userId || null);
-    const pickup = await resolvePickupWarehouse(storefront, result.settings?.pickup?.sellerName);
+    const provider = await shippingProviderSettingsService.getActiveProviderForNewOrders(storefront);
+    const pickup = await resolvePickupWarehouse(storefront, result.settings?.pickup?.sellerName, provider);
     return res.json({
       success: true,
       message: `Label logo saved for ${storefront} storefront`,
@@ -224,7 +236,11 @@ exports.uploadShipmozoLabelLogo = async (req, res) => {
         logoPublicId: result.logoPublicId,
         pickupIdentity: {
           name: pickup?.name || '',
-          source: pickup?.source || 'env'
+          source: pickup?.source || 'env',
+          provider: pickup?.provider || provider || null,
+          lines: Array.isArray(pickup?.lines) ? pickup.lines : [],
+          phone: pickup?.phone || '',
+          pincode: pickup?.pincode || ''
         }
       }
     });
@@ -241,7 +257,8 @@ exports.removeShipmozoLabelLogo = async (req, res) => {
   try {
     const storefront = resolveSettingsStorefront(req);
     const result = await removeLabelLogo(storefront, req.userId || null);
-    const pickup = await resolvePickupWarehouse(storefront, result.settings?.pickup?.sellerName);
+    const provider = await shippingProviderSettingsService.getActiveProviderForNewOrders(storefront);
+    const pickup = await resolvePickupWarehouse(storefront, result.settings?.pickup?.sellerName, provider);
     return res.json({
       success: true,
       message: `Label logo removed for ${storefront} storefront`,
@@ -250,7 +267,11 @@ exports.removeShipmozoLabelLogo = async (req, res) => {
         settings: result.settings,
         pickupIdentity: {
           name: pickup?.name || '',
-          source: pickup?.source || 'env'
+          source: pickup?.source || 'env',
+          provider: pickup?.provider || provider || null,
+          lines: Array.isArray(pickup?.lines) ? pickup.lines : [],
+          phone: pickup?.phone || '',
+          pincode: pickup?.pincode || ''
         }
       }
     });

@@ -13,6 +13,11 @@ const { evaluateOrderPaymentForShiprocketFulfillment } = require('../utils/order
 const { ensureShipmentForOrderExport } = require('../controllers/order.controller');
 const { mergeReturnInfo } = require('./rtoRefund.service');
 const { mergeOrderScopeFilter } = require('../utils/adminOrderScope');
+const {
+  getCancelledOrderRefundAmount,
+  orderHasCapturedPaymentForCancel,
+  roundMoney2,
+} = require('../utils/cancelledOrderRefundAmount');
 
 const FULFILLMENT_ITEM_POPULATE = { path: 'items.productId', select: 'name slug shipping' };
 
@@ -36,29 +41,12 @@ function normalizeTerminalUnpaidFinancials(order) {
 }
 
 /**
- * @param {import('mongoose').Document|object} order
- * @returns {number}
- */
-function getCancelledOrderRefundAmount(order) {
-  const paymentStatus = String(order?.paymentStatus || '').toLowerCase();
-  if (paymentStatus === 'partially_paid') {
-    return Math.max(0, Number(order?.amountPaidInr) || 0);
-  }
-  if (paymentStatus === 'paid') {
-    return Math.max(0, Number(order?.totalAmount) || 0);
-  }
-  return 0;
-}
-
-/**
  * @param {import('mongoose').Document} order
  * @param {{ reason?: string }} [opts]
  */
 async function attemptRefundForCancelledPaidOrder(order, opts = {}) {
-  const paymentStatus = String(order.paymentStatus || '').toLowerCase();
-  const wasPaid = paymentStatus === 'paid' || paymentStatus === 'partially_paid';
   const paymentId = order.paymentInfo?.razorpayPaymentId;
-  if (!wasPaid || !paymentId || !razorpay) {
+  if (!orderHasCapturedPaymentForCancel(order) || !paymentId || !razorpay) {
     return { refundAttempted: false, refundWarning: null };
   }
 
@@ -77,11 +65,32 @@ async function attemptRefundForCancelledPaidOrder(order, opts = {}) {
       }
     });
 
-    order.paymentStatus =
-      refundPaise >= Math.round((Number(order.totalAmount) || 0) * 100) ? 'refunded' : 'partially_refunded';
+    const amountPaise = Number(refund.amount);
+    const refundedInr = Number.isFinite(amountPaise) && amountPaise > 0
+      ? roundMoney2(amountPaise / 100)
+      : refundAmountInr;
+    const remainingPaidInr = roundMoney2(
+      Math.max(0, roundMoney2(Number(order.amountPaidInr) || 0) - refundedInr)
+    );
+
+    order.refundHistory = order.refundHistory || [];
+    if (!order.refundHistory.some((row) => row.refundId === refund.id)) {
+      order.refundHistory.push({
+        refundId: refund.id,
+        amountInr: refundedInr,
+        amountPaise: Number.isFinite(amountPaise) ? amountPaise : refundPaise,
+        status: refund.status || 'processed',
+        reason: opts.reason || 'Order cancelled by admin',
+        createdAt: new Date()
+      });
+    }
+    order.markModified('refundHistory');
+    order.amountPaidInr = remainingPaidInr;
+    order.balanceDueInr = 0;
+    order.paymentStatus = remainingPaidInr <= 0.01 ? 'refunded' : 'partially_refunded';
     order.returnInfo = mergeReturnInfo(order.returnInfo, {
       refundContext: 'cancellation',
-      refundAmount: refundAmountInr,
+      refundAmount: refundedInr,
       refundId: refund.id,
       status: 'refunded',
       approvedAt: new Date()
@@ -315,13 +324,11 @@ async function runAdminCancelOrderSingle(orderId, opts = {}) {
       };
     }
 
-    const paymentStatus = String(order.paymentStatus || '').toLowerCase();
-    const wasFullyPaid = paymentStatus === 'paid';
-    const wasPartiallyPaid = paymentStatus === 'partially_paid';
-    const hadCapturedPayment = wasFullyPaid || wasPartiallyPaid;
+    const hadCapturedPayment = orderHasCapturedPaymentForCancel(order);
     const canInitiateRefund =
       hadCapturedPayment &&
-      Boolean(order.paymentInfo?.razorpayPaymentId);
+      Boolean(order.paymentInfo?.razorpayPaymentId) &&
+      getCancelledOrderRefundAmount(order) > 0.01;
     const refundAmountInr = canInitiateRefund ? getCancelledOrderRefundAmount(order) : 0;
 
     order.orderStatus = 'cancelled';
@@ -332,6 +339,14 @@ async function runAdminCancelOrderSingle(orderId, opts = {}) {
     order.paymentInfo = order.paymentInfo || {};
     order.paymentInfo.cancellationReason = 'admin_cancelled';
     order.paymentInfo.cancelledAt = new Date();
+    if (order.paymentInfo.oosShippingSettlement?.pending) {
+      order.paymentInfo.oosShippingSettlement = {
+        ...order.paymentInfo.oosShippingSettlement,
+        pending: false,
+        clearedAt: new Date().toISOString(),
+        clearReason: 'admin_cancelled'
+      };
+    }
     order.returnInfo = mergeReturnInfo(order.returnInfo, {
       refundContext: 'cancellation',
       status: canInitiateRefund ? 'refund_pending' : hadCapturedPayment ? 'refund_unavailable' : 'not_required',
@@ -378,5 +393,6 @@ async function runAdminCancelOrderSingle(orderId, opts = {}) {
 
 module.exports = {
   runAdminApproveOrderSingle,
-  runAdminCancelOrderSingle
+  runAdminCancelOrderSingle,
+  getCancelledOrderRefundAmount
 };

@@ -12,7 +12,7 @@ const router = express.Router();
  * - Products read:  admin | product_manager | inventory_manager
  * - Products write: admin | product_manager
  * - Orders:         admin | order_manager | product_manager | inventory_manager
- * - Requests / accounts / settings: admin | product_manager | order_manager
+ * - Requests / accounts / settings: admin | product_manager
  */
 const productReadRoles = authorizeRoles('admin', 'product_manager', 'inventory_manager');
 const productWriteRoles = authorizeRoles('admin', 'product_manager');
@@ -22,7 +22,7 @@ const orderRoles = authorizeRoles(
   'product_manager',
   'inventory_manager'
 );
-const authOpsRoles = authorizeRoles('admin', 'product_manager', 'order_manager');
+const authOpsRoles = authorizeRoles('admin', 'product_manager');
 
 router.use(verifyToken);
 

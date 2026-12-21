@@ -15,7 +15,7 @@ const {
 const router = express.Router();
 
 router.use(verifyToken);
-router.use(authorizeRoles('admin', 'marketing_manager', 'order_manager'));
+router.use(authorizeRoles('admin', 'marketing_manager'));
 router.use(requireStrictAdminStorefrontScope);
 
 router.get('/', listGiftEnquiries);

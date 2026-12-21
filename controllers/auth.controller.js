@@ -1307,8 +1307,20 @@ const logout = async (req, res) => {
       }
     }
 
-    const logoutPortal = normalizeRefreshPortal(req.body?.portal || req.headers['x-auth-portal'] || req.user?.portal || req.user?.userType);
-    const { refreshToken } = readRefreshTokenFromRequest(req, logoutPortal || 'ecomm');
+    const decodedAccess = token ? jwt.decode(token) : null;
+    const logoutPortal =
+      normalizeRefreshPortal(
+        req.body?.portal ||
+        req.headers['x-auth-portal'] ||
+        decodedAccess?.portal ||
+        req.user?.portal ||
+        req.user?.userType
+      ) || 'ecomm';
+    const logoutCookieName = resolveRefreshCookieName(logoutPortal);
+    const refreshToken =
+      req.cookies?.[logoutCookieName] ||
+      (logoutPortal === 'ecomm' ? req.cookies?.refreshToken : null) ||
+      null;
     if (refreshToken) {
       const hashedToken = hashToken(refreshToken);
       const decoded = jwt.decode(refreshToken);
@@ -1317,7 +1329,7 @@ const logout = async (req, res) => {
       }
     }
 
-    clearRefreshTokenCookie(req, res, logoutPortal || 'ecomm');
+    clearRefreshTokenCookie(req, res, logoutPortal);
 
     return res.status(200).json({
       success: true,

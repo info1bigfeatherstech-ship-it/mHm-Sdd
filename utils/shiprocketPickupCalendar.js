@@ -214,7 +214,8 @@ function parsePickupPreferencesFromPayload(raw, opts = {}) {
     holidays: [...holidays].sort(),
     hasScheduleRules: hasWeekdayRules || hasHolidayRules,
     source: hasWeekdayRules || hasHolidayRules ? 'shiprocket_pickup_settings' : 'none',
-    locationRecordFound: Boolean(location)
+    locationRecordFound: Boolean(location),
+    locationRecord: location || null
   };
 }
 
@@ -274,6 +275,8 @@ module.exports = {
   weekdayIndexInTimeZone,
   normalizeYmd,
   parsePickupPreferencesFromPayload,
+  collectLocationRecords,
+  pickLocationRecord,
   buildPickupCalendar,
   isPickupDateAllowed
 };

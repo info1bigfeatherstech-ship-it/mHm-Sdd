@@ -32,10 +32,15 @@ const {
     rereserveOrderStockHold,
     attachProductCodesToOrderItems
 } = require('../services/orderStockBridge.service');
-const { mergeOrderLineItemsIntoUserCart } = require('../services/restoreCartFromOrder.service');
 const { findCartForStorefront } = require('../services/cartStorefront.service');
 const { addressBelongsToStorefront } = require('../utils/customerStorefrontScope');
 const paymentHoldExpiryService = require('../services/paymentHoldExpiry.service');
+const {
+    isCustomerVisibleOrder,
+    attachCustomerCheckoutState,
+    buildCustomerCheckoutState
+} = require('../utils/customerOrderVisibility');
+const { attachCustomerOrderPaymentDisplay } = require('../utils/customerOrderPaymentDisplay');
 const checkoutSettingsService = require('../services/checkoutSettings.service');
 const { buildGstInvoiceViewModel } = require('../utils/gstInvoice');
 const {
@@ -50,8 +55,14 @@ const {
 const { allocateUniqueOrderId, orderIdsForDigitSuffix } = require('../utils/orderId');
 const { mergeReturnInfo } = require('../services/rtoRefund.service');
 const {
-    mergeAdminOrderFilter
+    mergeAdminOrderFilter,
+    getAdminOrderMatch
 } = require('../utils/adminOrderScope');
+const {
+    isTerminalUnpaidOrderStatus,
+    isShipmentBlockedOrderStatus,
+    httpStatusForAdminApprovalResult
+} = require('../utils/adminOrderActionEligibility');
 const {
     isCustomerProductReturnRequest,
     buildAdminProductReturnRequestMatch
@@ -297,6 +308,17 @@ function uploadReturnProofToCloudinary(file, orderId) {
     });
 }
 
+async function findOrderForRazorpayRefund(refundEntity) {
+    const paymentId = String(refundEntity?.payment_id || '').trim();
+    if (!paymentId) return null;
+    return Order.findOne({
+        $or: [
+            { 'paymentInfo.razorpayPaymentId': paymentId },
+            { 'paymentInfo.sessions.razorpayPaymentId': paymentId }
+        ]
+    });
+}
+
 async function applyRefundEntryToOrder(order, refundEntity) {
     if (!order || !refundEntity) return;
     const amountPaise = Number(refundEntity.amount);
@@ -384,6 +406,12 @@ function canViewOrderForRequest(req, order, isOrderStaff) {
     if (!ownerId) return false;
     const requesterId = req.userId != null ? String(req.userId) : null;
     return Boolean(requesterId && ownerId === requesterId);
+}
+
+/** Customer must not open unpaid checkout that never captured payment and is already terminal. */
+function customerCannotSeeOrder(req, order, isOrderStaff) {
+    if (isOrderStaff) return false;
+    return !isCustomerVisibleOrder(order);
 }
 
 function isTerminalUnpaidOrder(orderLike) {
@@ -723,9 +751,17 @@ async function ensureShipmentForOrder({ order, trigger }) {
         };
     }
 
+    const shipmentOrderStatus = String(order.orderStatus || '').toLowerCase();
+    if (isShipmentBlockedOrderStatus(shipmentOrderStatus)) {
+        return {
+            success: false,
+            code: 'ORDER_STATUS_NOT_ELIGIBLE',
+            message: `Shipment cannot be created for ${order.orderStatus || 'this'} orders.`
+        };
+    }
+
     if (!isLegacyAutoFulfillOnCheckout()) {
-        const st = String(order.orderStatus || '').toLowerCase();
-        if (st === 'pending') {
+        if (shipmentOrderStatus === 'pending') {
             return {
                 success: false,
                 code: 'ORDER_AWAITING_ADMIN_CONFIRMATION',
@@ -2287,25 +2323,30 @@ exports.razorpayWebhook = async (req, res) => {
             case 'refund.created':
             case 'refund.processed': {
                 const refund = payload.refund.entity;
-                const refundOrder = await Order.findOne({ 'paymentInfo.razorpayPaymentId': refund.payment_id });
-                if (refundOrder) {
-                    await applyRefundEntryToOrder(refundOrder, refund);
-                    try {
-                        const { handleRazorpayRefundForRtoNotifications } = require('../services/rtoNotification.service');
-                        await handleRazorpayRefundForRtoNotifications(refundOrder, refund, event);
-                    } catch (notifyErr) {
-                        logger.warn('[rtoNotification] Razorpay refund notify failed', {
-                            message: notifyErr.message,
-                            event
-                        });
-                    }
+                const refundOrder = await findOrderForRazorpayRefund(refund);
+                if (!refundOrder) {
+                    logger.warn('[paymentState] Refund webhook skipped — no matching order for payment id', {
+                        refundId: refund?.id || null,
+                        paymentId: refund?.payment_id || null
+                    });
+                    break;
+                }
+                await applyRefundEntryToOrder(refundOrder, refund);
+                try {
+                    const { handleRazorpayRefundForRtoNotifications } = require('../services/rtoNotification.service');
+                    await handleRazorpayRefundForRtoNotifications(refundOrder, refund, event);
+                } catch (notifyErr) {
+                    logger.warn('[rtoNotification] Razorpay refund notify failed', {
+                        message: notifyErr.message,
+                        event
+                    });
                 }
                 break;
             }
 
             case 'refund.failed': {
                 const refund = payload.refund.entity;
-                const refundOrder = await Order.findOne({ 'paymentInfo.razorpayPaymentId': refund.payment_id });
+                const refundOrder = await findOrderForRazorpayRefund(refund);
                 if (refundOrder) {
                     try {
                         const { handleRazorpayRefundForRtoNotifications } = require('../services/rtoNotification.service');
@@ -2793,9 +2834,9 @@ exports.initiatePendingOrderPayment = async (req, res) => {
 };
 
 /**
- * User dismissed Razorpay (or never completed) while still on checkout — void the pending
- * unpaid online order, release reserved stock, and merge order lines back into the cart.
- * Idempotent for orders already voided via this path or payment hold timeout (cart already restored).
+ * User closed Razorpay without paying. Keep the unpaid online checkout pending so the
+ * customer can retry until paymentHoldExpiresAt. Do not cancel, release stock, or restore
+ * the cart here — timeout expiry owns that terminal path.
  */
 exports.abandonOnlineCheckout = async (req, res) => {
     const { orderId } = req.params;
@@ -2807,60 +2848,21 @@ exports.abandonOnlineCheckout = async (req, res) => {
             return respondOrderError(res, 400, 'INVALID_ORDER_ID', 'Order id is required');
         }
 
-        const existing = await Order.findOne({ orderId: oid, userId }).lean();
+        const existing = await Order.findOne({ orderId: oid, userId });
         if (!existing) {
             return respondOrderError(res, 404, 'ORDER_NOT_FOUND', 'Order not found');
         }
 
-        const priorReason = String(existing.paymentInfo?.cancellationReason || '');
-        if (String(existing.orderStatus || '').toLowerCase() === 'cancelled') {
-            if (
-                priorReason === 'checkout_gateway_dismissed' ||
-                priorReason === 'payment_timeout'
-            ) {
-                return res.json({
-                    success: true,
-                    alreadyProcessed: true,
-                    message: 'Order was already cancelled.'
-                });
-            }
-            return respondOrderError(
-                res,
-                409,
-                'ORDER_NOT_ELIGIBLE',
-                'This order cannot be returned to checkout. Use My orders if you need help.'
-            );
+        if (!isCustomerVisibleOrder(existing)) {
+            return respondOrderError(res, 404, 'ORDER_NOT_FOUND', 'Order not found');
         }
 
-        if (String(existing.orderStatus || '').toLowerCase() !== 'pending') {
-            return respondOrderError(
-                res,
-                409,
-                'ORDER_NOT_ELIGIBLE',
-                'Only a pending unpaid checkout can be returned to the cart.'
-            );
-        }
-
-        if (String(existing.paymentStatus || '').toLowerCase() !== 'pending') {
-            return respondOrderError(
-                res,
-                409,
-                'INVALID_PAYMENT_STATE',
-                'Payment is no longer pending. Check My orders.'
-            );
-        }
-
-        if (String(existing.paymentInfo?.method || '').toLowerCase() !== 'online') {
-            return respondOrderError(
-                res,
-                400,
-                'PAYMENT_NOT_ONLINE',
-                'This action applies only to online checkout orders.'
-            );
-        }
-
+        const orderStatus = String(existing.orderStatus || '').toLowerCase();
+        const paymentStatus = String(existing.paymentStatus || '').toLowerCase();
+        const method = String(existing.paymentInfo?.method || '').toLowerCase();
         const paid = Number(existing.amountPaidInr || 0);
-        if (paid > 0.01) {
+
+        if (paid > 0.01 || paymentStatus === 'paid' || paymentStatus === 'partially_paid') {
             return respondOrderError(
                 res,
                 409,
@@ -2869,86 +2871,54 @@ exports.abandonOnlineCheckout = async (req, res) => {
             );
         }
 
-        const session = await mongoose.startSession();
-        session.startTransaction();
-
-        try {
-            const order = await Order.findOne({
-                orderId: oid,
-                userId,
-                orderStatus: 'pending',
-                paymentStatus: 'pending',
-                'paymentInfo.method': 'online',
-                $or: [{ amountPaidInr: { $lte: 0.005 } }, { amountPaidInr: { $exists: false } }]
-            }).session(session);
-
-            if (!order) {
-                await session.abortTransaction();
-                session.endSession();
-
-                const again = await Order.findOne({ orderId: oid, userId }).lean();
-                if (again && String(again.orderStatus || '').toLowerCase() === 'cancelled') {
-                    const r = String(again.paymentInfo?.cancellationReason || '');
-                    if (r === 'checkout_gateway_dismissed' || r === 'payment_timeout') {
-                        return res.json({
-                            success: true,
-                            alreadyProcessed: true,
-                            message: 'Order was already cancelled.'
-                        });
-                    }
-                }
-
-                return respondOrderError(
-                    res,
-                    409,
-                    'CHECKOUT_STATE_CHANGED',
-                    'Checkout changed while processing. Refresh the page or open My orders.'
-                );
-            }
-
-            order.orderStatus = 'cancelled';
-            order.paymentStatus = 'failed';
-            order.paymentInfo = order.paymentInfo || {};
-            order.paymentInfo.status = 'abandoned';
-            order.paymentInfo.cancellationReason = 'checkout_gateway_dismissed';
-            order.paymentInfo.cancelledAt = new Date();
-            order.markModified('paymentInfo');
-            normalizeTerminalUnpaidFinancials(order);
-
-            await order.save({ session });
-            await releaseOrderStockHold(order, session);
-            await order.save({ session });
-            await mergeOrderLineItemsIntoUserCart(order.userId, order.items, session, order.storefront || 'ecomm');
-
-            await session.commitTransaction();
-            session.endSession();
-
-            logger.info('abandonOnlineCheckout: voided pending order and restored cart', {
-                orderId: order.orderId,
-                userId: String(userId)
-            });
-
-            return res.json({
-                success: true,
-                alreadyProcessed: false,
-                orderId: order.orderId,
-                message: 'Returned to checkout. You can change payment options and place the order again.'
-            });
-        } catch (inner) {
-            await session.abortTransaction().catch(() => {});
-            session.endSession();
-            logger.error('abandonOnlineCheckout transaction failed', {
-                orderId: oid,
-                message: inner.message,
-                stack: inner.stack
-            });
-            return respondOrderError(res, 500, 'ABANDON_CHECKOUT_FAILED', 'Could not return to checkout. Try again or open My orders.', {
-                error: inner.message
-            });
+        if (method !== 'online') {
+            return respondOrderError(
+                res,
+                400,
+                'PAYMENT_NOT_ONLINE',
+                'This action applies only to online checkout orders.'
+            );
         }
+
+        if (orderStatus !== 'pending' && orderStatus !== 'payment_failed') {
+            return respondOrderError(
+                res,
+                409,
+                'ORDER_NOT_ELIGIBLE',
+                'Only a pending unpaid checkout can stay open for payment retry.'
+            );
+        }
+
+        existing.paymentInfo = existing.paymentInfo || {};
+        existing.paymentInfo.checkoutDismissedAt = new Date();
+        if (String(existing.paymentInfo.status || '').toLowerCase() === 'created') {
+            existing.paymentInfo.status = 'created';
+        }
+        existing.markModified('paymentInfo');
+        await existing.save();
+
+        const checkout = buildCustomerCheckoutState(existing);
+        logger.info('abandonOnlineCheckout: kept unpaid checkout pending for retry', {
+            orderId: existing.orderId,
+            userId: String(userId),
+            canRetryPayment: checkout.canRetryPayment
+        });
+
+        return res.json({
+            success: true,
+            alreadyProcessed: false,
+            keptPending: true,
+            orderId: existing.orderId,
+            canRetryPayment: checkout.canRetryPayment,
+            paymentHoldExpiresAt: checkout.paymentHoldExpiresAt,
+            paymentWindowExpired: checkout.paymentWindowExpired,
+            message: checkout.canRetryPayment
+                ? 'Payment is still pending. Complete payment from My orders before the payment window ends.'
+                : 'The payment window for this checkout has ended.'
+        });
     } catch (error) {
         logger.error('abandonOnlineCheckout', { message: error.message, stack: error.stack });
-        return respondOrderError(res, 500, 'INTERNAL_ERROR', 'Could not return to checkout');
+        return respondOrderError(res, 500, 'INTERNAL_ERROR', 'Could not update checkout payment state');
     }
 };
 
@@ -2977,6 +2947,10 @@ exports.getOrder = async (req, res) => {
 
         if (!canViewOrderForRequest(req, order, isOrderStaff)) {
             return buildUnauthorizedOrderResponse(res);
+        }
+
+        if (customerCannotSeeOrder(req, order, isOrderStaff)) {
+            return respondOrderError(res, 404, 'ORDER_NOT_FOUND', 'Order not found');
         }
 
         // Self-heal historical split state: paid/partially_paid but orderStatus still payment_failed.
@@ -3150,6 +3124,11 @@ exports.getOrder = async (req, res) => {
             transformedOrder.returnInfo.windowDays = RETURN_REQUEST_WINDOW_DAYS;
         }
 
+        if (!isOrderStaff) {
+            attachCustomerCheckoutState(transformedOrder);
+            attachCustomerOrderPaymentDisplay(transformedOrder);
+        }
+
         const payload = {
             success: true,
             order: transformedOrder
@@ -3178,13 +3157,16 @@ exports.getUserOrders = async (req, res) => {
         const orders = await Order.find({ userId: req.userId })
             .sort({ createdAt: -1 })
             .select(
-                'orderId totalAmount orderStatus paymentStatus createdAt deliveryCharges tax subtotal paymentHoldExpiresAt balanceDueInr amountPaidInr paymentInfo customerFacingNotes'
+                'orderId totalAmount orderStatus paymentStatus createdAt deliveryCharges tax subtotal paymentHoldExpiresAt balanceDueInr amountPaidInr paymentInfo customerFacingNotes fulfillmentMode returnInfo refundHistory'
             );
-        const normalizedOrders = orders.map((doc) => {
-            const plain = doc.toObject();
-            normalizeTerminalUnpaidFinancials(plain);
-            return plain;
-        });
+        const normalizedOrders = orders
+            .map((doc) => {
+                const plain = doc.toObject();
+                normalizeTerminalUnpaidFinancials(plain);
+                return plain;
+            })
+            .filter((plain) => isCustomerVisibleOrder(plain))
+            .map((plain) => attachCustomerOrderPaymentDisplay(attachCustomerCheckoutState(plain)));
 
         return res.json({
             success: true,
@@ -3375,6 +3357,67 @@ exports.updateOrderStatus = async (req, res) => {
             );
         }
 
+        const currentStatus = String(order.orderStatus || '').toLowerCase();
+        const scopeMatch = getAdminOrderMatch(req);
+
+        // Confirm / cancel must use the guarded approval workflow (pending + payment + stock).
+        // Lazy-require avoids a cycle: approval service imports ensureShipment from this controller.
+        if (status === 'confirmed') {
+            const { runAdminApproveOrderSingle } = require('../services/adminOrderApproval.service');
+            const result = await runAdminApproveOrderSingle(order.orderId, { scopeMatch });
+            if (!result.success) {
+                return respondOrderError(
+                    res,
+                    httpStatusForAdminApprovalResult(result),
+                    result.code || 'ORDER_CONFIRM_FAILED',
+                    result.message || 'Order could not be confirmed.'
+                );
+            }
+            return res.json({
+                success: true,
+                message: result.message || 'Order confirmed successfully',
+                order: {
+                    orderId: order.orderId,
+                    orderStatus: result.orderStatus || 'confirmed'
+                },
+                skipped: Boolean(result.skipped),
+                code: result.code || null,
+                shipment: result.shipment || null
+            });
+        }
+
+        if (status === 'cancelled') {
+            const { runAdminCancelOrderSingle } = require('../services/adminOrderApproval.service');
+            const result = await runAdminCancelOrderSingle(order.orderId, { scopeMatch });
+            if (!result.success) {
+                return respondOrderError(
+                    res,
+                    httpStatusForAdminApprovalResult(result),
+                    result.code || 'ORDER_CANCEL_FAILED',
+                    result.message || 'Order could not be cancelled.'
+                );
+            }
+            return res.json({
+                success: true,
+                message: result.message || 'Order cancelled',
+                order: {
+                    orderId: order.orderId,
+                    orderStatus: 'cancelled'
+                },
+                skipped: Boolean(result.skipped),
+                refundWarning: result.refundWarning || undefined
+            });
+        }
+
+        if (isTerminalUnpaidOrderStatus(currentStatus)) {
+            return respondOrderError(
+                res,
+                409,
+                'ORDER_STATUS_NOT_ELIGIBLE',
+                `Cannot change status of a ${currentStatus} order from this action.`
+            );
+        }
+
         order.orderStatus = status;
         
         if (status === 'shipped') {
@@ -3424,6 +3467,19 @@ exports.generateInvoice = async (req, res) => {
 
         if (!canViewOrderForRequest(req, order, isOrderStaffRequest(req))) {
             return buildUnauthorizedOrderResponse(res);
+        }
+
+        if (customerCannotSeeOrder(req, order, isOrderStaffRequest(req))) {
+            return respondOrderError(res, 404, 'ORDER_NOT_FOUND', 'Order not found');
+        }
+
+        if (!isOrderStaffRequest(req) && buildCustomerCheckoutState(order).paymentPending) {
+            return respondOrderError(
+                res,
+                409,
+                'INVOICE_NOT_AVAILABLE_UNTIL_PAYMENT',
+                'Invoice is available after payment is completed.'
+            );
         }
 
         const invoice = {
@@ -3687,6 +3743,10 @@ exports.trackOrder = async (req, res) => {
 
         if (!canViewOrderForRequest(req, orderDoc, isOrderStaffRequest(req))) {
             return buildUnauthorizedOrderResponse(res);
+        }
+
+        if (customerCannotSeeOrder(req, orderDoc, isOrderStaffRequest(req))) {
+            return respondOrderError(res, 404, 'ORDER_NOT_FOUND', 'Order not found');
         }
 
         const awbCode = orderDoc.shipmentInfo?.awbCode || orderDoc.shipmentInfo?.trackingNumber || null;

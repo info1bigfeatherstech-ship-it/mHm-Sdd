@@ -15,6 +15,11 @@ const {
   roundMoney2
 } = require('../services/dropshipOrderPricing.service');
 const { isCodPaymentMode } = require('../utils/dropshipperValidators');
+const {
+  isCustomerVisibleOrder,
+  attachCustomerCheckoutState,
+  customerVisibleOrderMongoMatch
+} = require('../../utils/customerOrderVisibility');
 
 let _razorpay = null;
 function getRazorpay() {
@@ -606,7 +611,10 @@ exports.listOrders = async (req, res) => {
 
     const filter = {
       storefront: 'dropship',
-      $or: [{ userId: ds._id }, { 'dropshipMeta.dropshipperId': ds._id }]
+      $and: [
+        { $or: [{ userId: ds._id }, { 'dropshipMeta.dropshipperId': ds._id }] },
+        customerVisibleOrderMongoMatch()
+      ]
     };
     if (ref) {
       filter['dropshipMeta.ref'] = new RegExp(ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -619,20 +627,24 @@ exports.listOrders = async (req, res) => {
         .skip(skip)
         .limit(limit)
         .select(
-          'orderId orderStatus paymentStatus totalAmount subtotal deliveryCharges createdAt dropshipMeta paymentHoldExpiresAt amountPaidInr balanceDueInr items shipmentInfo shippingProvider'
+          'orderId orderStatus paymentStatus totalAmount subtotal deliveryCharges createdAt dropshipMeta paymentHoldExpiresAt amountPaidInr balanceDueInr items shipmentInfo shippingProvider paymentInfo'
         )
         .lean()
     ]);
 
+    const visibleOrders = orders
+      .filter((order) => isCustomerVisibleOrder(order))
+      .map((order) => attachCustomerCheckoutState({ ...order }));
+
     return ok(res, {
-      orders,
-      items: orders,
+      orders: visibleOrders,
+      items: visibleOrders,
       total,
       page,
       limit,
       data: {
-        orders,
-        items: orders,
+        orders: visibleOrders,
+        items: visibleOrders,
         total,
         page,
         limit
@@ -653,11 +665,12 @@ exports.getOrder = async (req, res) => {
 
     const orderId = String(req.params.orderId || '').trim();
     const order = await Order.findOne({ orderId, storefront: 'dropship' }).lean();
-    if (!order || !ownershipOk(order, ds._id)) {
+    if (!order || !ownershipOk(order, ds._id) || !isCustomerVisibleOrder(order)) {
       return fail(res, 404, 'ORDER_NOT_FOUND', 'Order not found');
     }
 
-    return ok(res, { order, data: order });
+    const visible = attachCustomerCheckoutState({ ...order });
+    return ok(res, { order: visible, data: visible });
   } catch (error) {
     return fail(res, 500, 'ORDER_GET_FAILED', error.message || 'Failed to load order');
   }

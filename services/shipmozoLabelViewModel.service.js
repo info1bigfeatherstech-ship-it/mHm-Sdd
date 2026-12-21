@@ -7,6 +7,9 @@
 const shippingProviderSettingsService = require('./shippingProviderSettings.service');
 const { sanitizeSettings, defaultSettings } = require('./shipmozoLabelSettings.service');
 const ShipmozoService = require('../utils/shipmozo');
+const ShiprocketService = require('../utils/shiprocket');
+const pickupCalendarUtil = require('../utils/shiprocketPickupCalendar');
+const { resolveOrderShippingProvider, SHIPPING_PROVIDERS } = require('../constants/shippingProviders');
 const logger = require('../utils/logger');
 const { getAppName } = require('../utils/appName');
 
@@ -168,74 +171,148 @@ function warehouseApiName(wh) {
   ).trim();
 }
 
-async function resolvePickupWarehouse(storefront, sellerNameOverride) {
+function applySellerNameOverride(base, sellerNameOverride) {
+  const override = String(sellerNameOverride || '').trim();
+  if (!override) return base;
+  return { ...base, name: override, source: 'override' };
+}
+
+function fallbackPickupIdentity(sellerNameOverride) {
   const override = String(sellerNameOverride || '').trim();
   const envName = String(process.env.STORE_LEGAL_NAME || process.env.STORE_NAME || 'Seller').trim();
+  return {
+    name: override || envName,
+    phone: String(process.env.STORE_PHONE || '').replace(/\D/g, '').slice(-10),
+    lines: [String(process.env.STORE_ADDRESS || '').trim()].filter(Boolean),
+    pincode: String(process.env.STORE_PINCODE || '').trim(),
+    source: override ? 'override' : 'env',
+    provider: null
+  };
+}
+
+async function resolveShipmozoPickup(storefront) {
+  const cfg = await shippingProviderSettingsService.getPublicConfig(storefront);
+  const warehouseId = String(cfg?.shipmozo?.warehouseId || '').trim();
+  const pickupPincode = String(cfg?.shipmozo?.pickupPincode || '').trim();
+  const title = String(cfg?.shipmozo?.warehouseAddressTitle || '').trim();
+  const envName = String(process.env.STORE_LEGAL_NAME || process.env.STORE_NAME || 'Seller').trim();
+  let wh = null;
+  if (warehouseId) {
+    try {
+      const list = await ShipmozoService.getWarehouses();
+      const rows = Array.isArray(list?.warehouses) ? list.warehouses : [];
+      wh =
+        rows.find((w) => String(w.id || w.warehouse_id || '') === warehouseId) ||
+        rows.find((w) => String(w.default || '').toUpperCase() === 'YES') ||
+        null;
+    } catch (err) {
+      logger.warn('shipmozo label warehouse list failed', { message: err?.message });
+    }
+  }
+  const shipmozoName = warehouseApiName(wh);
+  let name = envName;
+  let source = 'env';
+  if (shipmozoName) {
+    name = shipmozoName;
+    source = 'shipmozo';
+  } else if (title) {
+    name = title;
+    source = 'settings';
+  }
+  const phone = String(wh?.phone || process.env.STORE_PHONE || '').replace(/\D/g, '').slice(-10);
+  const lines = [
+    wh?.address_line_one || wh?.addressLineOne || wh?.address,
+    wh?.address_line_two || wh?.addressLineTwo,
+    [wh?.city, wh?.state, wh?.pincode || pickupPincode].filter(Boolean).join(', ')
+  ]
+    .map((x) => String(x || '').trim())
+    .filter(Boolean);
+  if (!lines.length && process.env.STORE_ADDRESS) {
+    lines.push(String(process.env.STORE_ADDRESS).trim());
+  }
+  return {
+    name,
+    phone,
+    lines,
+    pincode: wh?.pincode || pickupPincode || '',
+    source,
+    provider: SHIPPING_PROVIDERS.SHIPMOZO
+  };
+}
+
+async function resolveShiprocketPickup() {
+  const envName = String(process.env.STORE_LEGAL_NAME || process.env.STORE_NAME || 'Seller').trim();
+  const nickname = ShiprocketService.getConfiguredPickupLocationNickname();
+  let rec = null;
   try {
-    const cfg = await shippingProviderSettingsService.getPublicConfig(storefront);
-    const warehouseId = String(cfg?.shipmozo?.warehouseId || '').trim();
-    const pickupPincode = String(cfg?.shipmozo?.pickupPincode || '').trim();
-    const title = String(cfg?.shipmozo?.warehouseAddressTitle || '').trim();
-    let wh = null;
-    const cacheKey = `${storefront}:${warehouseId || 'none'}`;
+    const raw = await ShiprocketService.fetchPickupLocationsRaw();
+    if (raw?.success) {
+      rec = raw?.parsed?.locationRecord || null;
+      if (!rec) {
+        const payload = raw.raw && typeof raw.raw === 'object' ? raw.raw : {};
+        const dataNode = payload.data != null && typeof payload.data === 'object' ? payload.data : payload;
+        const records = pickupCalendarUtil.collectLocationRecords(dataNode);
+        rec = pickupCalendarUtil.pickLocationRecord(records, nickname);
+      }
+    }
+  } catch (err) {
+    logger.warn('shiprocket label pickup lookup failed', { message: err?.message });
+  }
+  const name = String(
+    rec?.name || rec?.pickup_location || rec?.pickupLocation || nickname || envName
+  ).trim();
+  const phone = String(rec?.phone || rec?.phone_number || process.env.STORE_PHONE || '')
+    .replace(/\D/g, '')
+    .slice(-10);
+  const pincode = String(rec?.pin_code || rec?.pincode || rec?.pinCode || process.env.STORE_PINCODE || '')
+    .replace(/\D/g, '')
+    .slice(0, 6);
+  const lines = [
+    rec?.address || rec?.address_line_one || rec?.addressLineOne,
+    rec?.address_2 || rec?.address_line_two || rec?.addressLineTwo,
+    [rec?.city, rec?.state, pincode].filter(Boolean).join(', ')
+  ]
+    .map((x) => String(x || '').trim())
+    .filter(Boolean);
+  if (!lines.length && process.env.STORE_ADDRESS) {
+    lines.push(String(process.env.STORE_ADDRESS).trim());
+  }
+  return {
+    name: name || envName,
+    phone,
+    lines,
+    pincode,
+    source: rec ? 'shiprocket' : 'env',
+    provider: SHIPPING_PROVIDERS.SHIPROCKET
+  };
+}
+
+async function resolvePickupWarehouse(storefront, sellerNameOverride, providerHint) {
+  const override = String(sellerNameOverride || '').trim();
+  try {
+    const hinted = String(providerHint || '').toLowerCase().trim();
+    const provider =
+      hinted === SHIPPING_PROVIDERS.SHIPMOZO || hinted === SHIPPING_PROVIDERS.SHIPROCKET
+        ? hinted
+        : await shippingProviderSettingsService.getActiveProviderForNewOrders(storefront);
+    const cacheKey = `${storefront}:${provider || 'none'}`;
     const cached = warehouseCache.get(cacheKey);
     let base = cached && Date.now() - cached.at < WAREHOUSE_CACHE_MS ? cached.value : null;
     if (!base) {
-      if (warehouseId) {
-        try {
-          const list = await ShipmozoService.getWarehouses();
-          const rows = Array.isArray(list?.warehouses) ? list.warehouses : [];
-          wh =
-            rows.find((w) => String(w.id || w.warehouse_id || '') === warehouseId) ||
-            rows.find((w) => String(w.default || '').toUpperCase() === 'YES') ||
-            null;
-        } catch (err) {
-          logger.warn('shipmozo label warehouse list failed', { message: err?.message });
-        }
+      base =
+        provider === SHIPPING_PROVIDERS.SHIPMOZO
+          ? await resolveShipmozoPickup(storefront)
+          : await resolveShiprocketPickup();
+      if ((!base.lines || base.lines.length === 0) && provider === SHIPPING_PROVIDERS.SHIPROCKET) {
+        const shipmozoFallback = await resolveShipmozoPickup(storefront);
+        if (shipmozoFallback.lines?.length) base = { ...base, lines: shipmozoFallback.lines, pincode: shipmozoFallback.pincode || base.pincode };
       }
-      const shipmozoName = warehouseApiName(wh);
-      let name = envName;
-      let source = 'env';
-      if (shipmozoName) {
-        name = shipmozoName;
-        source = 'shipmozo';
-      } else if (title) {
-        name = title;
-        source = 'settings';
-      }
-      const phone = String(wh?.phone || process.env.STORE_PHONE || '').replace(/\D/g, '').slice(-10);
-      const lines = [
-        wh?.address_line_one || wh?.addressLineOne || wh?.address,
-        wh?.address_line_two || wh?.addressLineTwo,
-        [wh?.city, wh?.state, wh?.pincode || pickupPincode].filter(Boolean).join(', ')
-      ]
-        .map((x) => String(x || '').trim())
-        .filter(Boolean);
-      if (!lines.length && process.env.STORE_ADDRESS) {
-        lines.push(String(process.env.STORE_ADDRESS).trim());
-      }
-      base = {
-        name,
-        phone,
-        lines,
-        pincode: wh?.pincode || pickupPincode || '',
-        source
-      };
       warehouseCache.set(cacheKey, { at: Date.now(), value: base });
     }
-    if (base.source !== 'shipmozo' && override) {
-      return { ...base, name: override, source: 'override' };
-    }
-    return base;
+    return applySellerNameOverride(base, override);
   } catch (err) {
     logger.warn('resolvePickupWarehouse failed', { message: err?.message });
-    return {
-      name: override || envName,
-      phone: String(process.env.STORE_PHONE || '').replace(/\D/g, '').slice(-10),
-      lines: [String(process.env.STORE_ADDRESS || '').trim()].filter(Boolean),
-      pincode: String(process.env.STORE_PINCODE || '').trim(),
-      source: override ? 'override' : 'env'
-    };
+    return fallbackPickupIdentity(override);
   }
 }
 
@@ -286,7 +363,11 @@ async function buildLabelViewModel(order, settingsPatch) {
   const addr = order?.addressSnapshot || {};
   const pay = paymentAndCollectable(order);
   const pack = dimsAndWeight(order);
-  const pickup = await resolvePickupWarehouse(warehouseStorefront, settings.pickup?.sellerName);
+  const pickup = await resolvePickupWarehouse(
+    warehouseStorefront,
+    settings.pickup?.sellerName,
+    resolveOrderShippingProvider(order)
+  );
   const { lines, totalQty, hiddenCount } = buildLineItems(order, settings.products);
   const awb = String(order?.shipmentInfo?.awbCode || order?.shipmentInfo?.trackingNumber || '').trim();
   const courier = displayCourierName(order);

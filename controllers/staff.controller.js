@@ -28,7 +28,7 @@ const { getAppName } = require('../utils/appName');
 // ==============================
 
 /** Allowed roles for staff members (admin only) */
-const ALLOWED_STAFF_ROLES = ['product_manager', 'order_manager', 'marketing_manager', 'inventory_manager'];
+const ALLOWED_STAFF_ROLES = ['product_manager', 'order_manager', 'marketing_manager', 'inventory_manager', 'packing_viewer'];
 
 /** OTP expiration time in seconds (10 minutes) */
 const OTP_EXPIRY_SECONDS = 600;
@@ -658,7 +658,7 @@ const getStaffById = async (req, res) => {
 const updateStaff = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, email, phone, role, status } = req.body;
+    const { name, email, phone, role, status, isActive } = req.body;
     const storefront = storefrontFromScope(req);
     const scopeFilter =
       storefront === 'wholesale'
@@ -701,14 +701,17 @@ const updateStaff = async (req, res) => {
       updates.role = role;
     }
     
-    if (status) {
-      if (!['active', 'inactive'].includes(status)) {
+    const nextStatus =
+      status ||
+      (typeof isActive === 'boolean' ? (isActive ? 'active' : 'inactive') : '');
+    if (nextStatus) {
+      if (!['active', 'inactive'].includes(nextStatus)) {
         return res.status(400).json({
           success: false,
           message: 'Status must be active or inactive'
         });
       }
-      updates.status = status;
+      updates.status = nextStatus;
     }
 
     const updatedStaff = await User.findOneAndUpdate(

@@ -20,6 +20,7 @@ const {
 } = require('../constants/sameDayDeliveryOrderQuery');
 const { createSddHttpError } = require('../utils/sameDayDeliveryMode');
 const { assertSameDayShipPayment } = require('../utils/sameDayShipPaymentGate');
+const { safeBuildAdminOrderPaymentDisplay } = require('../../utils/adminOrderPaymentDisplay');
 
 const razorpay =
   String(process.env.RAZORPAY_KEY_ID || '').trim() && String(process.env.RAZORPAY_KEY_SECRET || '').trim()
@@ -116,6 +117,7 @@ function serializeSddOrder(order) {
     refundHistory: o.refundHistory || [],
     returnInfo: o.returnInfo || null,
     paymentInfo: o.paymentInfo || null,
+    paymentDisplay: safeBuildAdminOrderPaymentDisplay(o),
     appliedCoupon: o.appliedCoupon || null,
     shippingWeightSnapshot: o.shippingWeightSnapshot || null,
     removedItemsArchive: o.removedItemsArchive || [],

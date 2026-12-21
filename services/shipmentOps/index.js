@@ -56,13 +56,7 @@ function buildShipmentOpsView(orderInput, options = {}) {
   const courierOps = buildCourierOpsDisplay({ opsState, order });
   const externalLinks = buildExternalLinks(order);
   const providerStatusRaw = order.shipmentInfo?.providerStatus || null;
-  let primaryActionLabel = policy.primaryActionLabel;
-  if (
-    policy.primaryAction === ACTION_KEYS.generateManifest &&
-    opsState === OPS_STATES.PICKUP_SCHEDULED
-  ) {
-    primaryActionLabel = 'Download manifest';
-  }
+  const primaryActionLabel = policy.primaryActionLabel;
 
   return {
     opsState,

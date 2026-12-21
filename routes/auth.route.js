@@ -207,7 +207,8 @@ router.post('/google', [
 // =============================================
 
 router.post('/refresh', refreshAccessToken);  //done
-router.post('/logout', verifyToken, logout);   //done
+// Cookie session can be revoked even if the access token is already expired.
+router.post('/logout', logout);
 
 // =============================================
 // 7️⃣ USER PROFILE (Protected)

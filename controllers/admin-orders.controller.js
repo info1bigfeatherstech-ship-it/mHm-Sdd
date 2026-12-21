@@ -16,10 +16,18 @@ const { autoSyncStaleOrdersInRange } = require('../services/adminOrderAutoSync.s
 const { mergeOrderScopeFilter, getAdminOrderMatch } = require('../utils/adminOrderScope');
 const { evaluateOrderPaymentForShiprocketFulfillment } = require('../utils/orderFulfillmentPaymentGate');
 const {
+  canAdminConfirmCourierOrder,
+  canAdminCancelCourierOrder,
+  canAdminEditCourierOrderBeforeConfirm
+} = require('../utils/adminOrderActionEligibility');
+const { isSameDayOrder } = require('../sameDayDelivery/utils/sameDayDeliveryMode');
+const { safeBuildAdminOrderPaymentDisplay } = require('../utils/adminOrderPaymentDisplay');
+const {
   buildShippingWeightSnapshotFromOrderItems,
   enrichShippingWeightSnapshotDims
 } = require('../utils/shippingWeightSnapshot');
 const { resolveOrderShippingProvider } = require('../constants/shippingProviders');
+const { omitRevenueFromTotals } = require('../utils/adminRevenueAccess');
 
 /**
  * Map order items for admin detail UI (product name / thumbnail / lineTotal).
@@ -60,12 +68,43 @@ function mapAdminDetailItems(orderDoc) {
 }
 
 /**
+ * Map archived removed lines for admin history UI.
+ * @param {object} orderDoc lean or mongoose doc.toObject()
+ */
+function mapAdminRemovedItemsArchive(orderDoc) {
+  return (orderDoc.removedItemsArchive || []).map((row) => {
+    const product = row.productId && typeof row.productId === 'object' ? row.productId : null;
+    const variant = product?.variants?.find((v) => String(v._id) === String(row.variantId));
+    const firstImg = Array.isArray(variant?.images)
+      ? variant.images[0]
+      : Array.isArray(product?.images)
+        ? product.images[0]
+        : null;
+    const thumbnailUrl =
+      typeof firstImg === 'string'
+        ? firstImg
+        : firstImg && typeof firstImg === 'object'
+          ? firstImg.url || firstImg.secure_url
+          : null;
+
+    return {
+      ...row,
+      productName: row.productName || product?.name || 'Product',
+      sku: row.sku || variant?.sku || null,
+      thumbnailUrl,
+      lineTotal: Number(row?.priceSnapshot?.total) || 0
+    };
+  });
+}
+
+/**
  * Build admin-facing order detail payload (full fields for Ops UI).
  * @param {import('mongoose').Document} order
  */
 async function buildAdminOrderDetailPayload(order) {
   const transformed = order.toObject ? order.toObject() : { ...order };
   transformed.items = mapAdminDetailItems(transformed);
+  transformed.removedItemsArchive = mapAdminRemovedItemsArchive(transformed);
   transformed.shippingProvider = resolveOrderShippingProvider(transformed);
 
   // Prefer frozen snapshot; fall back to populated Address doc when snapshot missing.
@@ -144,10 +183,23 @@ async function buildAdminOrderDetailPayload(order) {
   }
 
   const fulfillmentPaymentGate = evaluateOrderPaymentForShiprocketFulfillment(order);
+  transformed.canConfirmForFulfillment = canAdminConfirmCourierOrder(order);
+  transformed.canCancelBeforeConfirm = canAdminCancelCourierOrder(order);
+  transformed.canEditBeforeConfirm = canAdminEditCourierOrderBeforeConfirm(order);
+  transformed.isSameDayOrder = isSameDayOrder(order);
+  transformed.paymentDisplay = safeBuildAdminOrderPaymentDisplay(transformed);
+  transformed.fulfillmentPaymentGate = fulfillmentPaymentGate.ok
+    ? { ok: true, reason: fulfillmentPaymentGate.reason }
+    : {
+        ok: false,
+        code: fulfillmentPaymentGate.code || null,
+        message: fulfillmentPaymentGate.message || null
+      };
   try {
     const { buildShipmentOpsView } = require('../services/shipmentOps');
     transformed.shipmentOps = buildShipmentOpsView(order, {
       fulfillmentPaymentGate,
+      canConfirmForFulfillment: transformed.canConfirmForFulfillment,
       source: 'admin_order_detail'
     });
   } catch (opsErr) {
@@ -208,13 +260,13 @@ exports.getDashboardSummary = async (req, res) => {
           preset: range.presetLabel
         },
         scope: req.adminScope?.storefront || 'ecomm',
-        totals: {
+        totals: omitRevenueFromTotals({
           totalOrders: summary.totalOrders,
-          /** Gross merchandise value (excludes cancelled & payment_failed). */
+          /** Gross merchandise value (excludes cancelled & payment_failed). Admin only. */
           totalRevenueInr: summary.totalRevenueInr,
           totalPendingOrders: summary.totalPendingOrders,
           totalCompletedOrders: summary.totalCompletedOrders
-        },
+        }, req),
         countsByBucket: summary.countsByBucket
       }
     });
@@ -376,6 +428,91 @@ exports.getOrdersList = async (req, res) => {
   }
 };
 
+function escapeCsv(value) {
+  const s = String(value ?? '');
+  if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+/**
+ * GET /api/admin/orders/report
+ * CSV of the same scoped orders as the list: date range, bucket, and search.
+ * Same-day orders stay out of this standard courier report.
+ */
+exports.exportOrdersReport = async (req, res) => {
+  try {
+    const searchRaw = String(req.query.search || '').trim();
+    const searchIgnoresDateRange = Boolean(searchRaw);
+    let presetDays = req.query.presetDays;
+    if (presetDays == null && String(req.query.preset || '').toLowerCase() === '30d') {
+      presetDays = 30;
+    }
+
+    const range = resolveDateRange(
+      searchIgnoresDateRange
+        ? { rangePreset: 'all' }
+        : {
+            from: req.query.from,
+            to: req.query.to,
+            presetDays,
+            rangePreset: req.query.rangePreset || req.query.range || 'all'
+          }
+    );
+
+    const scopeMatch = mergeFilters(req.adminScope?.orderMatch || {}, null, null);
+    const dateScopeMatch = buildScopedDateMatch(range.from, range.to, scopeMatch);
+    const search = await buildSearchFilter(searchRaw);
+    const { buildSameDayExclusion } = require('../sameDayDelivery/constants/sameDayDeliveryOrderQuery');
+    const bucket = search ? buildSameDayExclusion() : buildBucketMatch(req.query.bucket);
+    const filter = mergeFilters(dateScopeMatch, search, bucket);
+
+    const orders = await Order.find(filter).sort({ createdAt: -1 }).limit(5000).lean();
+    const headers = [
+      'Order ID',
+      'Created At',
+      'Customer',
+      'Phone',
+      'Amount INR',
+      'Amount Paid INR',
+      'Balance Due INR',
+      'Payment Status',
+      'Payment Method',
+      'Order Status',
+      'Courier',
+      'AWB',
+      'Shipping Provider'
+    ];
+    const rows = orders.map((order) => {
+      const row = mapOrderRow(order);
+      return [
+        row.orderId,
+        row.createdAt ? new Date(row.createdAt).toISOString() : '',
+        order.addressSnapshot?.fullName || order.shippingAddress?.fullName || '',
+        row.contactPhone || '',
+        row.amountInr,
+        row.amountPaidInr,
+        row.balanceDueInr,
+        row.paymentStatus || '',
+        row.paymentMethod || '',
+        row.orderStatus || '',
+        row.courier || '',
+        row.awbCode || '',
+        row.shippingProvider || ''
+      ];
+    });
+
+    const csv = [headers.map(escapeCsv).join(','), ...rows.map((r) => r.map(escapeCsv).join(','))].join('\n');
+    const preset = range.presetLabel || 'all';
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="orders-report-${preset}-${Date.now()}.csv"`);
+    res.setHeader('X-Report-Row-Count', String(rows.length));
+    res.setHeader('X-Report-Truncated', orders.length >= 5000 ? '1' : '0');
+    return res.send(csv);
+  } catch (err) {
+    return sendError(res, err, 'Could not export orders report');
+  }
+};
+
 /**
  * POST /api/admin/orders/auto-sync-statuses
  * Background sync: reconcile stale in-range forward orders (Shiprocket + Shipmozo) → DB.
@@ -465,6 +602,7 @@ exports.getOrderDetail = async (req, res) => {
     const filter = mergeOrderScopeFilter({ orderId }, getAdminOrderMatch(req));
     const order = await Order.findOne(filter)
       .populate('items.productId', 'name slug images variants')
+      .populate('removedItemsArchive.productId', 'name slug images variants')
       .populate('userId', 'name email phone')
       .populate('address');
 
