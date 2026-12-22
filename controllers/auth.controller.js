@@ -30,6 +30,7 @@ const {
   andFilters,
   customerScopeFilter
 } = require('../utils/accountScope');
+const { recordCustomerLastSeenNow } = require('../services/customerLastSeen.service');
 
 // Import from OTP service
 const {
@@ -676,6 +677,7 @@ const register = async (req, res) => {
     });
 
     setRefreshTokenCookie(req, res, 'ecomm', refreshToken);
+    recordCustomerLastSeenNow(user);
 
     return res.status(200).json(buildRegisterLoginPayload(user, accessToken));
 
@@ -738,6 +740,7 @@ const verifyOTPAndLogin = async (req, res) => {
       });
 
       setRefreshTokenCookie(req, res, 'ecomm', refreshToken);
+      recordCustomerLastSeenNow(user);
 
       return res.status(200).json({
         success: true,
@@ -813,6 +816,7 @@ const verifyOTPAndLogin = async (req, res) => {
     });
 
     setRefreshTokenCookie(req, res, 'ecomm', refreshToken);
+    recordCustomerLastSeenNow(user);
 
     return res.status(200).json({
       success: true,
@@ -901,7 +905,9 @@ await refreshTokenSession.appendSession(user._id, {
 });
 
    setRefreshTokenCookie(req, res, portal || 'ecomm', refreshToken);
-
+    if (!portal || portal === 'ecomm' || portal === 'wholesale') {
+      recordCustomerLastSeenNow(user);
+    }
 
     return res.status(200).json({
       success: true,
@@ -1728,6 +1734,7 @@ const googleAuth = async (req, res) => {
     });
 
     setRefreshTokenCookie(req, res, 'ecomm', refreshToken);
+    recordCustomerLastSeenNow(user);
 
     const publicUser = buildPublicAuthUser(user);
     return res.status(200).json({

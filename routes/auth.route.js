@@ -47,8 +47,7 @@ router.post(
             .trim()
             .optional({ checkFalsy: true })
             .isEmail()
-            .withMessage('Invalid email format')
-            .normalizeEmail(),
+            .withMessage('Invalid email format'),
         body('phone')
             .trim()
             .notEmpty()

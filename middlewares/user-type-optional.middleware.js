@@ -1,6 +1,11 @@
 // middleware/user-type-optional.middleware.js
 const User = require('../models/User');
 const jwt = require('jsonwebtoken');
+const {
+  isCustomerAccount,
+  shouldRecordStorefrontLastSeen,
+  touchCustomerLastSeen
+} = require('../services/customerLastSeen.service');
 
 const optionalAuth = async (req, res, next) => {
   try {
@@ -30,11 +35,14 @@ const optionalAuth = async (req, res, next) => {
       return next();
     }
 
-    const user = await User.findById(decoded.id).select('userType');
+    const user = await User.findById(decoded.id).select('userType role');
     
     if (user && user.userType) {
       req.userType = user.userType;
       req.userId = decoded.id;
+      if (isCustomerAccount(user) && shouldRecordStorefrontLastSeen(req)) {
+        touchCustomerLastSeen(user._id);
+      }
     } else {
       req.userType = 'user';
       req.userId = null;

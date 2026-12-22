@@ -126,8 +126,7 @@ router.post(
       .notEmpty()
       .withMessage('Email is required')
       .isEmail()
-      .withMessage('Valid email is required')
-      .normalizeEmail(),
+      .withMessage('Valid email is required'),
     body('phone')
       .optional({ values: 'falsy' })
       .trim()

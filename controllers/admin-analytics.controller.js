@@ -3,6 +3,7 @@ const User = require('../models/User');
 const Cart = require('../models/cart');
 const Wishlist = require('../models/Wishlist');
 const Product = require('../models/Product');
+const Order = require('../models/Order');
 const mongoose = require('mongoose');
 const {
   sendBulkCartReminderEmails,
@@ -16,6 +17,10 @@ const {
   sendBulkWishlistReminderPushes,
   MAX_BULK_RECIPIENTS: MAX_BULK_WISHLIST_PUSH_RECIPIENTS
 } = require('../services/wishlistReminderPush.service');
+const {
+  sendCustomerOutreach,
+  getLatestOutreachStatus,
+} = require('../services/customerOutreach.service');
 const leadsPushSettingsService = require('../services/leadsPushSettings.service');
 const engagementAnalyticsService = require('../services/engagementAnalytics.service');
 
@@ -44,7 +49,7 @@ function scopedCartQueryFromReq(req, extra = {}) {
   return mergeCustomerStorefrontFilter(extra, storefront);
 }
 
-const ADMIN_CART_PRODUCT_SELECT = 'name title slug variants';
+const ADMIN_CART_PRODUCT_SELECT = 'name title slug variants image thumbnail imageUrl images';
 const ADMIN_CART_POPULATE = [
   { path: 'userId', select: 'name email phone role' },
   {
@@ -58,11 +63,176 @@ function getItemUnitPrice(priceSnapshot) {
   return priceSnapshot.sale ?? priceSnapshot.base ?? 0;
 }
 
+function resolveAdminImageUrl(images) {
+  const list = Array.isArray(images) ? [...images] : [];
+  list.sort((a, b) => Number(a?.order || 0) - Number(b?.order || 0));
+  for (const img of list) {
+    if (!img) continue;
+    if (typeof img === 'string') {
+      const url = img.trim();
+      if (url) return url;
+      continue;
+    }
+    if (typeof img === 'object') {
+      const url = String(img.url || img.secure_url || img.src || '').trim();
+      if (url) return url;
+    }
+  }
+  return null;
+}
+
+function resolveAdminProductImage(product, variant) {
+  const matched = resolveAdminImageUrl(variant?.images);
+  if (matched) return matched;
+  const variants = Array.isArray(product?.variants) ? product.variants : [];
+  for (const item of variants) {
+    const url = resolveAdminImageUrl(item?.images);
+    if (url) return url;
+  }
+  const productImages = resolveAdminImageUrl(product?.images);
+  if (productImages) return productImages;
+  for (const value of [product?.image, product?.thumbnail, product?.imageUrl, product?.cardImage]) {
+    if (!value) continue;
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'object') {
+      const url = String(value.url || value.secure_url || '').trim();
+      if (url) return url;
+    }
+  }
+  return null;
+}
+
+const ADMIN_WISHLIST_POPULATE = [
+  { path: 'userId', select: 'name email phone role' },
+  { path: 'products.productId', select: 'name title slug variants image thumbnail imageUrl images' },
+];
+
+function formatAdminWishlistRecord(wishlist, extra = {}) {
+  const formatted = formatAdminWishlist(wishlist);
+  return {
+    _id: wishlist?._id || formatted._id,
+    user: wishlist?.userId || null,
+    products: formatted.items.map((item) => ({
+      productId: item.productId,
+      productName: item.productName,
+      variantId: item.variantId,
+      addedAt: item.addedAt,
+      price: item.unitPrice,
+      imageUrl: item.imageUrl,
+    })),
+    items: formatted.items,
+    itemCount: formatted.itemCount,
+    totalValue: formatted.totalValue,
+    createdAt: formatted.createdAt,
+    updatedAt: formatted.updatedAt,
+    ...extra,
+  };
+}
+
+// Keep projection simple. Nested refreshTokens.token uses select:false, and
+// excluding the parent path in Mongo can throw a path-collision error.
+const ADMIN_USER_SAFE_SELECT = '-password';
+
+function toIsoOrNull(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function resolveCustomerLastActive(user) {
+  return toIsoOrNull(user?.lastSeenAt) || null;
+}
+
+function getVariantUnitPrice(variant) {
+  const price = variant?.price || {};
+  const base = Number(price.base || 0);
+  const sale = price.sale == null ? null : Number(price.sale);
+  const now = Date.now();
+  const saleStarted = !variant?.price?.saleStartDate || now >= new Date(variant.price.saleStartDate).getTime();
+  const saleNotEnded = !variant?.price?.saleEndDate || now <= new Date(variant.price.saleEndDate).getTime();
+  if (sale != null && Number.isFinite(sale) && sale < base && saleStarted && saleNotEnded) {
+    return sale;
+  }
+  return Number.isFinite(base) ? base : 0;
+}
+
+function sanitizeAdminUser(user) {
+  if (!user || typeof user !== 'object') return user;
+  const safe = { ...user };
+  delete safe.password;
+  delete safe.refreshTokens;
+  delete safe.refreshToken;
+  delete safe.emailVerificationOTP;
+  delete safe.emailVerificationOTPExpires;
+  delete safe.phoneVerificationOTP;
+  delete safe.phoneVerificationOTPExpires;
+  delete safe.passwordResetOTP;
+  delete safe.passwordResetOTPExpires;
+  delete safe.contactChangeField;
+  delete safe.contactChangeValue;
+  delete safe.contactChangeOTP;
+  delete safe.contactChangeOTPExpires;
+  delete safe.contactChangeOTPAttempts;
+  return safe;
+}
+
+function formatAdminWishlist(wishlist) {
+  const products = Array.isArray(wishlist?.products) ? wishlist.products : [];
+  const items = products.map((entry) => {
+    const product = entry?.productId && typeof entry.productId === 'object' ? entry.productId : null;
+    const variants = Array.isArray(product?.variants) ? product.variants : [];
+    const matchedVariant = entry?.variantId
+      ? variants.find((variant) => String(variant._id) === String(entry.variantId))
+      : null;
+    const variant = matchedVariant || variants.find((item) => item?.isActive !== false) || variants[0] || null;
+    const unitPrice = getVariantUnitPrice(variant);
+    const imageUrl = resolveAdminProductImage(product, variant);
+
+    return {
+      productId: product?._id || entry?.productId || null,
+      productName: product?.title || product?.name || 'Unavailable product',
+      productSlug: product?.slug || null,
+      variantId: entry?.variantId || variant?._id || null,
+      sku: variant?.sku || null,
+      productCode: variant?.productCode || null,
+      unitPrice,
+      imageUrl,
+      addedAt: toIsoOrNull(entry?.addedAt),
+      available: Boolean(product)
+    };
+  });
+
+  const totalValue = items.reduce((sum, item) => sum + Number(item.unitPrice || 0), 0);
+
+  return {
+    _id: wishlist?._id || null,
+    itemCount: items.length,
+    totalValue,
+    updatedAt: toIsoOrNull(wishlist?.updatedAt),
+    createdAt: toIsoOrNull(wishlist?.createdAt),
+    items
+  };
+}
+
+function summarizeCartValue(cart) {
+  if (!cart) return 0;
+  if (typeof cart.totalAmount === 'number' && Number.isFinite(cart.totalAmount) && cart.totalAmount > 0) {
+    return cart.totalAmount;
+  }
+  const items = Array.isArray(cart.items) ? cart.items : [];
+  return items.reduce((sum, item) => {
+    const unit = getItemUnitPrice(item.priceSnapshot);
+    return sum + unit * Number(item.quantity || 1);
+  }, 0);
+}
+
 function formatAdminCartItem(item) {
-  const product = item.productId;
-  const variant = product?.variants?.find(
-    (v) => String(v._id) === String(item.variantId)
-  );
+  const product = item.productId && typeof item.productId === 'object' ? item.productId : null;
+  const variants = Array.isArray(product?.variants) ? product.variants : [];
+  const variant = variants.find((v) => String(v._id) === String(item.variantId))
+    || variants.find((v) => v?.isActive !== false)
+    || variants[0]
+    || null;
 
   const unitPrice = getItemUnitPrice(item.priceSnapshot);
   const quantity = item.quantity || 1;
@@ -81,7 +251,7 @@ function formatAdminCartItem(item) {
     variantAttributes: item.variantAttributesSnapshot?.length
       ? item.variantAttributesSnapshot
       : variant?.attributes || [],
-    imageUrl: variant?.images?.[0]?.url || null,
+    imageUrl: resolveAdminProductImage(product, variant),
     addedAt: item.createdAt
   };
 }
@@ -156,7 +326,7 @@ const getAllUsers = async (req, res) => {
 
     const [users, total] = await Promise.all([
       User.find(query)
-        .select('-password -refreshToken') // Exclude sensitive data
+        .select(ADMIN_USER_SAFE_SELECT)
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -174,38 +344,58 @@ const getAllUsers = async (req, res) => {
       pushMetaByUserId = new Map();
     }
 
-    // Get additional stats for each user
-    const usersWithStats = await Promise.all(
-      users.map(async (user) => {
-        let cartItemsCount = 0;
-        let wishlistCount = 0;
-        try {
-          const cartt = await findCartForStorefront(
-            user._id,
-            resolveCustomerStorefrontFromReq(req)
-          );
-          cartItemsCount = cartt?.items?.length || 0;
-        } catch {
-          cartItemsCount = 0;
-        }
-        try {
-          const wishlist = await Wishlist.findOne({ userId: user._id });
-          wishlistCount = wishlist?.products?.length || 0;
-        } catch {
-          wishlistCount = 0;
-        }
+    const userIds = users.map((u) => u._id);
+    const storefront = resolveCustomerStorefrontFromReq(req);
+    let cartByUserId = new Map();
+    let wishlistByUserId = new Map();
+    try {
+      const [carts, wishlists] = await Promise.all([
+        userIds.length
+          ? Cart.find(mergeCustomerStorefrontFilter({ userId: { $in: userIds } }, storefront))
+              .select('userId items totalAmount updatedAt')
+              .lean()
+          : [],
+        userIds.length
+          ? Wishlist.find({ userId: { $in: userIds } }).select('userId products').lean()
+          : [],
+      ]);
 
-        return engagementAnalyticsService.attachEngagementFields(
-          {
-            ...user,
-            cartItemsCount,
-            wishlistCount,
-            lastActive: user.updatedAt || user.createdAt,
-          },
-          pushMetaByUserId
-        );
-      })
-    );
+      for (const cart of carts) {
+        const key = String(cart.userId);
+        const existing = cartByUserId.get(key);
+        if (!existing || (cart.items?.length || 0) > (existing.items?.length || 0)) {
+          cartByUserId.set(key, cart);
+        }
+      }
+      wishlistByUserId = new Map(wishlists.map((wishlist) => [String(wishlist.userId), wishlist]));
+    } catch (statsErr) {
+      console.warn('getAllUsers cart/wishlist enrich failed', statsErr?.message);
+    }
+
+    const usersWithStats = users.map((user) => {
+      const key = String(user._id);
+      const cart = cartByUserId.get(key);
+      const wishlist = wishlistByUserId.get(key);
+      const cartItemsCount = Array.isArray(cart?.items)
+        ? cart.items.reduce((sum, item) => sum + Number(item.quantity || 1), 0)
+        : 0;
+      const cartValue = summarizeCartValue(cart);
+      const wishlistCount = Array.isArray(wishlist?.products) ? wishlist.products.length : 0;
+      const safeUser = sanitizeAdminUser(user);
+      const lastActive = resolveCustomerLastActive(safeUser);
+
+      return engagementAnalyticsService.attachEngagementFields(
+        {
+          ...safeUser,
+          cartItemsCount,
+          cartValue,
+          wishlistCount,
+          lastSeenAt: lastActive,
+          lastActive,
+        },
+        pushMetaByUserId
+      );
+    });
 
     return res.status(200).json({
       success: true,
@@ -338,7 +528,7 @@ const exportUsersExcel = async (req, res) => {
 // =============================================
 // 2. GET USER DETAILS BY ID (READ ONLY)
 // =============================================
-const           getUserById = async (req, res) => {
+const getUserById = async (req, res) => {
   try {
     const { userId } = req.params;
 
@@ -350,7 +540,7 @@ const           getUserById = async (req, res) => {
     }
 
     const user = await User.findOne(mergeAnd({ _id: userId }, scopedUserQueryFromReq(req)))
-      .select('-password -refreshToken')
+      .select(ADMIN_USER_SAFE_SELECT)
       .lean();
 
     if (!user) {
@@ -360,22 +550,74 @@ const           getUserById = async (req, res) => {
       });
     }
 
-    const userCart = await findCartForStorefront(user._id, resolveCustomerStorefrontFromReq(req))
-      .populate(ADMIN_CART_POPULATE)
-      .lean();
+    const storefront = resolveCustomerStorefrontFromReq(req);
+    const [userCart, wishlist, orderStats, recentOrders] = await Promise.all([
+      findCartForStorefront(user._id, storefront)
+        .populate(ADMIN_CART_POPULATE)
+        .lean(),
+      Wishlist.findOne({ userId: user._id })
+        .populate('products.productId', 'name title slug variants')
+        .lean(),
+      Order.aggregate([
+        { $match: mergeCustomerStorefrontFilter({ userId: user._id }, storefront) },
+        {
+          $group: {
+            _id: null,
+            orderCount: { $sum: 1 },
+            lastOrderAt: { $max: '$createdAt' }
+          }
+        }
+      ]),
+      Order.find(mergeCustomerStorefrontFilter({ userId: user._id }, storefront))
+        .select('orderId orderStatus paymentStatus totalAmount createdAt')
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean()
+    ]);
 
-    // Get wishlist details
-    const wishlist = await Wishlist.findOne({ userId: user._id })
-      .populate('products.productId', 'name slug price variants')
-      .lean();
+    const safeUser = sanitizeAdminUser(user);
+    const formattedCart = userCart
+      ? formatAdminCart(userCart)
+      : { items: [], totalAmount: 0, itemCount: 0 };
+    if (!formattedCart.totalAmount) {
+      formattedCart.totalAmount = summarizeCartValue(userCart);
+    }
+    formattedCart.itemCount = Array.isArray(formattedCart.items)
+      ? formattedCart.items.reduce((sum, item) => sum + Number(item.quantity || 1), 0)
+      : 0;
+    formattedCart.updatedAt = toIsoOrNull(formattedCart.updatedAt);
+    formattedCart.createdAt = toIsoOrNull(formattedCart.createdAt);
+    const formattedWishlist = formatAdminWishlist(wishlist);
+    const stats = orderStats[0] || {};
 
     return res.status(200).json({
       success: true,
       scope: scopeLabelFromReq(req),
       data: {
-        user,
-        cart: userCart ? formatAdminCart(userCart) : { items: [], totalAmount: 0, itemCount: 0 },
-        wishlist: wishlist || { products: [] }
+        user: {
+          ...safeUser,
+          createdAt: toIsoOrNull(safeUser.createdAt),
+          updatedAt: toIsoOrNull(safeUser.updatedAt),
+          lastSeenAt: resolveCustomerLastActive(safeUser),
+          lastActive: resolveCustomerLastActive(safeUser)
+        },
+        cart: {
+          ...formattedCart,
+          createdAt: toIsoOrNull(formattedCart.createdAt),
+          updatedAt: toIsoOrNull(formattedCart.updatedAt)
+        },
+        wishlist: formattedWishlist,
+        orders: {
+          orderCount: Number(stats.orderCount || 0),
+          lastOrderAt: toIsoOrNull(stats.lastOrderAt),
+          recent: (recentOrders || []).map((order) => ({
+            orderId: order.orderId,
+            orderStatus: order.orderStatus,
+            paymentStatus: order.paymentStatus,
+            totalAmount: Number(order.totalAmount || 0),
+            createdAt: toIsoOrNull(order.createdAt)
+          }))
+        }
       }
     });
 
@@ -641,10 +883,19 @@ const getCartById = async (req, res) => {
       });
     }
 
+    const formatted = formatAdminCart(cart);
+    const outreach = formatted.user?._id
+      ? await getLatestOutreachStatus({
+          userId: formatted.user._id,
+          storefront: resolveCustomerStorefrontFromReq(req),
+          context: 'cart',
+        })
+      : { email: null, push: null, whatsapp: null };
+
     return res.status(200).json({
       success: true,
       scope: scopeLabelFromReq(req),
-      data: formatAdminCart(cart)
+      data: { ...formatted, outreach }
     });
   } catch (error) {
     console.error('Get cart by ID error:', error);
@@ -683,8 +934,7 @@ const getAllWishlists = async (req, res) => {
 
     const [wishlists, total] = await Promise.all([
       Wishlist.find(scopeQuery)
-        .populate('userId', 'name email phone role')
-        .populate('products.productId', 'name slug images price')
+        .populate(ADMIN_WISHLIST_POPULATE)
         .sort(sort)
         .skip(skip)
         .limit(limit)
@@ -692,20 +942,7 @@ const getAllWishlists = async (req, res) => {
       Wishlist.countDocuments(scopeQuery)
     ]);
 
-    const formattedWishlists = wishlists.map(wishlist => ({
-      _id: wishlist._id,
-      user: wishlist.userId,
-      products: wishlist.products.map(p => ({
-        productId: p.productId?._id,
-        productName: p.productId?.name,
-        variantId: p.variantId,
-        addedAt: p.addedAt,
-        price: p.productId?.price?.sale || p.productId?.price?.base
-      })),
-      createdAt: wishlist.createdAt,
-      updatedAt: wishlist.updatedAt,
-      itemCount: wishlist.products.length
-    }));
+    const formattedWishlists = wishlists.map((wishlist) => formatAdminWishlistRecord(wishlist));
 
     return res.status(200).json({
       success: true,
@@ -767,8 +1004,7 @@ const getStaleWishlists = async (req, res) => {
       'products.addedAt': { $lt: cutoffDate },
       'products.0': { $exists: true }
     })
-      .populate('userId', 'name email phone')
-      .populate('products.productId', 'name slug price')
+      .populate(ADMIN_WISHLIST_POPULATE)
       .sort({ 'products.addedAt': 1 })
       .skip(skip)
       .limit(limit)
@@ -780,26 +1016,31 @@ const getStaleWishlists = async (req, res) => {
       'products.0': { $exists: true }
     });
 
-    const formattedWishlists = wishlists.map(wishlist => {
-      // Get oldest product in wishlist
-      const oldestProduct = wishlist.products.reduce((oldest, p) => 
-        p.addedAt < oldest.addedAt ? p : oldest, wishlist.products[0]);
-      
-      return {
-        _id: wishlist._id,
-        user: wishlist.userId,
-        products: wishlist.products.map(p => ({
-          productId: p.productId?._id,
-          productName: p.productId?.name,
-          variantId: p.variantId,
-          addedAt: p.addedAt,
-          daysSinceAdded: Math.floor((Date.now() - new Date(p.addedAt)) / (1000 * 60 * 60 * 24))
+    const formattedWishlists = wishlists.map((wishlist) => {
+      const products = Array.isArray(wishlist.products) ? wishlist.products : [];
+      const oldestProduct = products.reduce(
+        (oldest, p) => (p.addedAt < oldest.addedAt ? p : oldest),
+        products[0]
+      );
+      const daysSinceOldestItem = oldestProduct?.addedAt
+        ? Math.floor((Date.now() - new Date(oldestProduct.addedAt)) / (1000 * 60 * 60 * 24))
+        : days;
+
+      return formatAdminWishlistRecord(wishlist, {
+        oldestItemAddedAt: oldestProduct?.addedAt || null,
+        daysSinceOldestItem,
+        products: formatAdminWishlist(wishlist).items.map((item) => ({
+          productId: item.productId,
+          productName: item.productName,
+          variantId: item.variantId,
+          addedAt: item.addedAt,
+          price: item.unitPrice,
+          imageUrl: item.imageUrl,
+          daysSinceAdded: item.addedAt
+            ? Math.floor((Date.now() - new Date(item.addedAt)) / (1000 * 60 * 60 * 24))
+            : null,
         })),
-        oldestItemAddedAt: oldestProduct.addedAt,
-        daysSinceOldestItem: Math.floor((Date.now() - new Date(oldestProduct.addedAt)) / (1000 * 60 * 60 * 24)),
-        itemCount: wishlist.products.length,
-        createdAt: wishlist.createdAt
-      };
+      });
     });
 
     return res.status(200).json({
@@ -820,6 +1061,66 @@ const getStaleWishlists = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Error fetching stale wishlists',
+      error: error.message
+    });
+  }
+};
+
+// =============================================
+// 7b. GET SINGLE WISHLIST BY ID (READ ONLY)
+// =============================================
+const getWishlistById = async (req, res) => {
+  try {
+    const { wishlistId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(wishlistId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid wishlist ID'
+      });
+    }
+
+    const scopedUserIds = await fetchScopedUserIds(req);
+    if (!scopedUserIds.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'Wishlist not found'
+      });
+    }
+
+    const wishlist = await Wishlist.findOne({
+      _id: wishlistId,
+      userId: { $in: scopedUserIds }
+    })
+      .populate(ADMIN_WISHLIST_POPULATE)
+      .lean();
+
+    if (!wishlist) {
+      return res.status(404).json({
+        success: false,
+        message: 'Wishlist not found'
+      });
+    }
+
+    const formatted = formatAdminWishlistRecord(wishlist);
+    const outreach = formatted.user?._id
+      ? await getLatestOutreachStatus({
+          userId: formatted.user._id,
+          storefront: resolveCustomerStorefrontFromReq(req),
+          context: 'wishlist',
+        })
+      : { email: null, push: null, whatsapp: null };
+
+    return res.status(200).json({
+      success: true,
+      scope: scopeLabelFromReq(req),
+      data: { ...formatted, outreach }
+    });
+  } catch (error) {
+    console.error('Get wishlist by ID error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Error fetching wishlist details',
       error: error.message
     });
   }
@@ -1229,6 +1530,48 @@ const getPushSubscribers = async (req, res) => {
   }
 };
 
+const sendCustomerOutreachAction = async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const context = req.body?.context;
+    const channel = req.body?.channel;
+
+    const result = await sendCustomerOutreach({
+      userId,
+      context,
+      channel,
+      scopeQuery: scopedUserQueryFromReq(req),
+      storefront: resolveCustomerStorefrontFromReq(req),
+      actorId: req.user?.id || req.userId || null,
+    });
+
+    const ok = result.status === 'sent' || result.status === 'opened';
+    return res.status(200).json({
+      success: true,
+      sent: result.status === 'sent',
+      opened: result.status === 'opened',
+      message: result.message,
+      data: result,
+      ok,
+    });
+  } catch (error) {
+    console.error('Customer outreach error:', error);
+    const code = error.code || 'OUTREACH_FAILED';
+    const status =
+      code === 'EMAIL_NOT_CONFIGURED' || code === 'PUSH_NOT_CONFIGURED'
+        ? 503
+        : ['INVALID_CONTEXT', 'INVALID_CHANNEL', 'INVALID_USER_IDS', 'USER_IDS_REQUIRED'].includes(code)
+          ? 400
+          : 500;
+    return res.status(status).json({
+      success: false,
+      code,
+      message: error.message || 'Could not complete this outreach action',
+      data: error.outreach || null,
+    });
+  }
+};
+
 const getPwaInstalls = async (req, res) => {
   try {
     const result = await engagementAnalyticsService.listPwaInstalls(
@@ -1257,12 +1600,14 @@ module.exports = {
   bulkCartReminderPush,
   bulkWishlistReminderPush,
   bulkCartReminderEmail,
+  sendCustomerOutreachAction,
   getAllCarts: getAllcarts,
   getAbandonedCarts: getAbandonedcarts,
   getHighValueCarts: getHighValuecarts,
   getCartById,
   getAllWishlists,
   getStaleWishlists,
+  getWishlistById,
   getPopularWishlistProducts,
   getDashboardSummary,
   getEngagementSummary,

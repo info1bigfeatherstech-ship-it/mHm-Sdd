@@ -160,6 +160,16 @@ const userSchema = new mongoose.Schema(
       default: null
     },
 
+    /**
+     * Last time this customer was seen on the website while logged in.
+     * Updated by a throttled write so storefront traffic does not flood Mongo.
+     */
+    lastSeenAt: {
+      type: Date,
+      default: null,
+      index: true
+    },
+
     status: {
       type: String,
       enum: ["active", "inactive"],

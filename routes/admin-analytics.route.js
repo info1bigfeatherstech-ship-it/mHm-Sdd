@@ -8,6 +8,7 @@ const {
   bulkCartReminderEmail,
   bulkCartReminderPush,
   bulkWishlistReminderPush,
+  sendCustomerOutreachAction,
   getLeadsPushSettings,
   updateLeadsPushSettings,
   getAllCarts,
@@ -16,6 +17,7 @@ const {
   getCartById,
   getAllWishlists,
   getStaleWishlists,
+  getWishlistById,
   getPopularWishlistProducts,
   getDashboardSummary,
   getEngagementSummary,
@@ -47,6 +49,7 @@ router.get('/engagement/pwa-installs', getPwaInstalls);
 router.post('/users/bulk-cart-reminder-email', bulkCartReminderEmail);
 router.post('/users/bulk-cart-reminder-push', bulkCartReminderPush);
 router.post('/users/bulk-wishlist-reminder-push', bulkWishlistReminderPush);
+router.post('/users/:userId/outreach', sendCustomerOutreachAction);
 router.get('/users/:userId', getUserById);
 
 // Cart analytics
@@ -59,6 +62,7 @@ router.get('/carts/:cartId', getCartById);
 router.get('/wishlists', getAllWishlists);
 router.get('/wishlists/stale', getStaleWishlists);
 router.get('/wishlists/popular-products', getPopularWishlistProducts);
+router.get('/wishlists/:wishlistId', getWishlistById);
 
 // Dashboard summary
 router.get('/dashboard/summary', getDashboardSummary);
