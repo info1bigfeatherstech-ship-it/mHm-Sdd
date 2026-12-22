@@ -275,8 +275,6 @@ module.exports = {
   weekdayIndexInTimeZone,
   normalizeYmd,
   parsePickupPreferencesFromPayload,
-  collectLocationRecords,
-  pickLocationRecord,
   buildPickupCalendar,
   isPickupDateAllowed
 };

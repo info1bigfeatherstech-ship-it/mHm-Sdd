@@ -294,6 +294,59 @@ function mongoCatalogAnd(storefront, ...clauses) {
 }
 
 /**
+ * Wholesale stays independent of ecomm/legacy Active.
+ * Legacy draft/archived still closes wholesale. Explicit wholesale=active
+ * is rejected when no variant has wholesale pricing.
+ *
+ * @param {object} input
+ * @param {string} [input.currentWholesale]
+ * @param {string|null} [input.legacyStatus]
+ * @param {string|null} [input.requestedWholesale]
+ * @param {boolean} input.hasEligibleVariant
+ * @returns {{ wholesale: string, reject: boolean, demoted: boolean }}
+ */
+function resolveWholesaleChannelForAdminUpdate({
+  currentWholesale,
+  legacyStatus,
+  requestedWholesale,
+  hasEligibleVariant
+} = {}) {
+  const current = normalizeLifecycle(currentWholesale, 'draft');
+  const explicit = requestedWholesale != null && String(requestedWholesale).trim() !== ''
+    ? normalizeLifecycle(String(requestedWholesale).trim().toLowerCase(), null)
+    : null;
+
+  if (explicit) {
+    if (explicit === 'active' && !hasEligibleVariant) {
+      return {
+        wholesale: current === 'active' ? 'draft' : current,
+        reject: true,
+        demoted: false
+      };
+    }
+    return { wholesale: explicit, reject: false, demoted: false };
+  }
+
+  const legacy = legacyStatus != null && String(legacyStatus).trim() !== ''
+    ? normalizeLifecycle(String(legacyStatus).trim().toLowerCase(), null)
+    : null;
+
+  if (legacy === 'draft' || legacy === 'archived') {
+    return {
+      wholesale: legacy,
+      reject: false,
+      demoted: current === 'active' && legacy !== 'active'
+    };
+  }
+
+  if (current === 'active' && !hasEligibleVariant) {
+    return { wholesale: 'draft', reject: false, demoted: true };
+  }
+
+  return { wholesale: current, reject: false, demoted: false };
+}
+
+/**
  * Merge partial channelStatus from admin API onto existing + legacy fallback.
  * @param {object} doc mongoose product doc
  * @param {object} parsed partial { ecomm?, wholesale? }
@@ -451,6 +504,7 @@ module.exports = {
   mongoCatalogListFilter,
   mongoCatalogAnd,
   mergeProductChannelStatus,
+  resolveWholesaleChannelForAdminUpdate,
   mergeVariantChannelVisibility,
   filterVariantsForStorefront,
   deriveProductChannelStatusFromVariants,

@@ -29,6 +29,7 @@ const {
   deriveProductChannelStatusFromLegacy,
   deriveVariantChannelVisibilityFromLegacy,
   mergeProductChannelStatus,
+  resolveWholesaleChannelForAdminUpdate,
   mergeVariantChannelVisibility,
   hasWholesalePricingConfig,
   hasWholesalePricingEligibleVariant,
@@ -4776,23 +4777,55 @@ const updateProduct = async (req, res) => {
     if (updates.brand !== undefined) {
       doc.brand = updates.brand;
     }
-    if (updates.status !== undefined) {
-      const normalizedStatus = normalizeLifecycleValue(updates.status) || 'draft';
-      doc.status = normalizedStatus;
-      doc.channelStatus = mergeProductChannelStatus(doc, {
-        ecomm: normalizedStatus,
-        wholesale: normalizedStatus
+    const parsedChannelStatus = updates.channelStatus !== undefined
+      ? normalizeOptionalLifecycleMap(parseIfString(updates.channelStatus, {}))
+      : {};
+    const legacyStatus = updates.status !== undefined
+      ? (normalizeLifecycleValue(updates.status) || 'draft')
+      : null;
+
+    if (legacyStatus || updates.channelStatus !== undefined) {
+      const currentChannels = mergeProductChannelStatus(doc, {});
+      if (legacyStatus) {
+        doc.status = legacyStatus;
+      }
+
+      const nextEcomm = parsedChannelStatus.ecomm || legacyStatus || currentChannels.ecomm;
+      const wholesaleDecision = resolveWholesaleChannelForAdminUpdate({
+        currentWholesale: currentChannels.wholesale,
+        legacyStatus,
+        requestedWholesale: parsedChannelStatus.wholesale || null,
+        hasEligibleVariant: hasWholesalePricingEligibleVariant(doc)
       });
-      propagateProductChannelStatusToVariants(doc, {
-        ecomm: normalizedStatus,
-        wholesale: normalizedStatus
-      });
-      doc.markModified('channelStatus');
-    }
-    if (updates.channelStatus !== undefined) {
-      const parsed = parseIfString(updates.channelStatus, {});
-      doc.channelStatus = mergeProductChannelStatus(doc, parsed);
-      propagateProductChannelStatusToVariants(doc, parsed);
+
+      if (wholesaleDecision.reject) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Cannot enable wholesale storefront: no variant has wholesale=true and wholesaleBase > 0. Update at least one variant first."
+        });
+      }
+
+      doc.channelStatus = {
+        ecomm: nextEcomm,
+        wholesale: wholesaleDecision.wholesale
+      };
+
+      const propagatePartial = {};
+      if (parsedChannelStatus.ecomm || legacyStatus) {
+        propagatePartial.ecomm = nextEcomm;
+      }
+      if (
+        parsedChannelStatus.wholesale ||
+        legacyStatus === 'draft' ||
+        legacyStatus === 'archived' ||
+        wholesaleDecision.demoted
+      ) {
+        propagatePartial.wholesale = wholesaleDecision.wholesale;
+      }
+      if (Object.keys(propagatePartial).length > 0) {
+        propagateProductChannelStatusToVariants(doc, propagatePartial);
+      }
       doc.markModified('channelStatus');
     }
     if (updates.isFeatured !== undefined) {
@@ -5182,11 +5215,17 @@ const updateProduct = async (req, res) => {
       doc.channelStatus?.wholesale === "active" &&
       !hasWholesalePricingEligibleVariant(doc)
     ) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Wholesale storefront is active but no eligible wholesale variant is available. Add/update at least one variant with wholesale=true and wholesaleBase > 0."
-      });
+      if (parsedChannelStatus.wholesale === "active") {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Wholesale storefront is active but no eligible wholesale variant is available. Add/update at least one variant with wholesale=true and wholesaleBase > 0."
+        });
+      }
+
+      doc.channelStatus = mergeProductChannelStatus(doc, { wholesale: "draft" });
+      propagateProductChannelStatusToVariants(doc, { wholesale: "draft" });
+      doc.markModified("channelStatus");
     }
 
     recomputeProductAggregates(doc);
@@ -5937,16 +5976,18 @@ const bulkUpdateProductStatus = async (req, res) => {
         ...normalizedChannelStatus
       };
 
-      // Backward compatibility: legacy `status` can still drive both channels in bulk.
       if (hasLegacyStatus) {
         nextChannelStatus.ecomm = normalizedLegacyStatus;
-        nextChannelStatus.wholesale = normalizedLegacyStatus;
       }
 
-      if (
-        nextChannelStatus.wholesale === 'active' &&
-        !hasWholesalePricingEligibleVariant(doc)
-      ) {
+      const wholesaleDecision = resolveWholesaleChannelForAdminUpdate({
+        currentWholesale: currentChannelStatus.wholesale,
+        legacyStatus: hasLegacyStatus ? normalizedLegacyStatus : null,
+        requestedWholesale: normalizedChannelStatus.wholesale || null,
+        hasEligibleVariant: hasWholesalePricingEligibleVariant(doc)
+      });
+
+      if (wholesaleDecision.reject) {
         skipped.push({
           slug: doc.slug,
           name: doc.name,
@@ -5957,15 +5998,19 @@ const bulkUpdateProductStatus = async (req, res) => {
         continue;
       }
 
+      nextChannelStatus.wholesale = wholesaleDecision.wholesale;
+
       const propagatePartial = {};
-      if (hasLegacyStatus) {
-        propagatePartial.ecomm = normalizedLegacyStatus;
-        propagatePartial.wholesale = normalizedLegacyStatus;
-      } else {
-        if (normalizedChannelStatus.ecomm != null) propagatePartial.ecomm = normalizedChannelStatus.ecomm;
-        if (normalizedChannelStatus.wholesale != null) {
-          propagatePartial.wholesale = normalizedChannelStatus.wholesale;
-        }
+      if (hasLegacyStatus || normalizedChannelStatus.ecomm != null) {
+        propagatePartial.ecomm = nextChannelStatus.ecomm;
+      }
+      if (
+        normalizedChannelStatus.wholesale != null ||
+        normalizedLegacyStatus === 'draft' ||
+        normalizedLegacyStatus === 'archived' ||
+        wholesaleDecision.demoted
+      ) {
+        propagatePartial.wholesale = nextChannelStatus.wholesale;
       }
 
       doc.channelStatus = nextChannelStatus;
@@ -6855,8 +6900,17 @@ const newVariant = {
 
   images: uploadedImages,
 
-  isActive: variant.isActive !== false
+  isActive: variant.isActive !== false,
+  channelVisibility: deriveVariantChannelVisibilityFromLegacy(
+    variant.isActive !== false,
+    variant.channelVisibility,
+    { isWholesaleEligible: false }
+  )
 };
+
+    if (product.channelStatus?.ecomm && product.channelStatus.ecomm !== 'active') {
+      newVariant.channelVisibility.ecomm = product.channelStatus.ecomm === 'archived' ? 'archived' : 'draft';
+    }
 
     if (variant.shipping) {
       variant.shipping = parseIfString(variant.shipping, variant.shipping);
@@ -6880,6 +6934,7 @@ const newVariant = {
     }
 
     product.variants.push(newVariant);
+    reconcileProductCatalogState(product);
 
     // =========================
     // 🔁 RECALCULATE TOTALS

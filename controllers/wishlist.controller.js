@@ -311,9 +311,14 @@ const removeFromWishlist = async (req, res) => {
       });
     }
 
+    const variantId = String(req.query?.variantId || '').trim();
+    const pullFilter = variantId
+      ? { productId: product._id, variantId }
+      : { productId: product._id };
+
     await Wishlist.updateOne(
       { userId },
-      { $pull: { products: { productId: product._id } } }
+      { $pull: { products: pullFilter } }
     );
 
     // Get updated wishlist

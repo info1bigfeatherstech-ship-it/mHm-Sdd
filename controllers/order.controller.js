@@ -3012,7 +3012,8 @@ exports.getOrder = async (req, res) => {
 
             return {
                 ...item,
-                sku: variant?.sku || null,
+                sku: variant?.sku || item.sku || null,
+                productCode: item.productCode || variant?.productCode || null,
                 thumbnailUrl,
                 lineTotal: Number(item.priceSnapshot?.total) || 0,
                 unavailable: isCancelledUnavailable,

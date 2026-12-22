@@ -14,6 +14,7 @@ const {
   overlayExternalStockOnProduct,
   overlayExternalStockOnProducts
 } = require('../services/inventoryStockOverlay.service');
+const { resolveVariantTitle } = require('../utils/variantCatalogFields');
 
 const CART_PRODUCT_SELECT =
   'name slug title description brand category seo soldInfo fomo hsnCode gstRate isFragile shipping attributes isFeatured status channelStatus createdAt updatedAt variants';
@@ -133,7 +134,7 @@ const formatcartItem = (item, product, variant, storefront) => {
     _id: product._id,
     name: product.name,
     slug: product.slug,
-    title: product.title,
+    title: resolveVariantTitle(variant, product),
     description: product.description,
     brand: product.brand,
     category: product.category,

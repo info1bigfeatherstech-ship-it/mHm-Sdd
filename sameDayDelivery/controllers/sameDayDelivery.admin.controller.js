@@ -106,12 +106,12 @@ exports.getOrdersSummary = async (req, res) => {
           to: range.to ? range.to.toISOString() : null,
           preset: range.presetLabel,
         },
-        totals: omitRevenueFromTotals({
+        totals: {
           totalOrders: summary.totalOrders,
           totalRevenueInr: summary.totalRevenueInr,
           totalPendingOrders: summary.totalPendingOrders,
           totalCompletedOrders: summary.totalCompletedOrders,
-        }, req),
+        },
         countsByTab: summary.countsByTab,
       },
     });
