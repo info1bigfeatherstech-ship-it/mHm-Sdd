@@ -858,9 +858,20 @@ app.use((err, req, res, next) => {
     : err.message;
 
   if (err.name === 'MulterError' && err.code === 'LIMIT_FILE_SIZE') {
-    message = String(req.path || '').includes('/categories')
-      ? 'Image file is too large. Maximum size is 20 MB for category images.'
-      : (err.message || 'Uploaded file is too large.');
+    const uploadPath = String(req.path || req.originalUrl || '');
+    if (uploadPath.includes('/categories')) {
+      message = 'Image file is too large. Maximum size is 20 MB for category images.';
+    } else if (uploadPath.includes('/bulk-new-products')) {
+      message = 'File is too large. CSV must be 10 MB or smaller and the ZIP must be 500 MB or smaller.';
+    } else if (
+      uploadPath.includes('/preview-csv') ||
+      uploadPath.includes('/preview-import-csv') ||
+      uploadPath.includes('/import-csv')
+    ) {
+      message = 'CSV file is too large. Maximum size is 10 MB.';
+    } else {
+      message = err.message || 'Uploaded file is too large.';
+    }
   }
 
   res.status(statusCode).json({
@@ -958,6 +969,15 @@ async function startApplication() {
       logger.info(`✓ Cache Stats: ${publicBase}/api/cache/stats`);
       logger.info('='.repeat(70));
     });
+    // CSV/ZIP bulk imports can run for several minutes. Keep the socket open
+    // long enough for the 10-minute client timeout instead of cutting at Node defaults.
+    server.timeout = 11 * 60 * 1000;
+    if (typeof server.requestTimeout === 'number') {
+      server.requestTimeout = 11 * 60 * 1000;
+    }
+    if (typeof server.headersTimeout === 'number') {
+      server.headersTimeout = 12 * 60 * 1000;
+    }
 
     gracefulShutdown.registerServer(server);
 

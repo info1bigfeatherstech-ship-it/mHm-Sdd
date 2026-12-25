@@ -233,6 +233,31 @@ function normalizeKeyForAliasMatch(key) {
   return String(key || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
 }
 
+/** Excel CSV exports often prefix the first header with a UTF-8 BOM. */
+function normalizeCsvHeader(header) {
+  return String(header || "").replace(/^\uFEFF/, "").trim();
+}
+
+/**
+ * Import parsers read CSV only. Excel templates must be saved as CSV first.
+ * Returns true when a response was already sent.
+ */
+function rejectNonCsvSpreadsheet(file, res) {
+  const name = String(file?.originalname || "").toLowerCase();
+  if (name.endsWith(".xlsx") || name.endsWith(".xls")) {
+    if (file?.path && fs.existsSync(file.path)) {
+      try { fs.unlinkSync(file.path); } catch (_) {}
+    }
+    res.status(422).json({
+      success: false,
+      message:
+        "Upload a .csv file. Download the Excel template, fill it, then use Save As → CSV before uploading."
+    });
+    return true;
+  }
+  return false;
+}
+
 function getRowFieldByAliases(row, aliases) {
   if (!row || typeof row !== "object") return undefined;
   const aliasSet = new Set((aliases || []).map((a) => normalizeKeyForAliasMatch(a)));
@@ -1574,6 +1599,7 @@ const importProductsFromCSV = async (req, res) => {
         message: "CSV file is required",
       });
     }
+    if (rejectNonCsvSpreadsheet(req.file, res)) return;
 
     const absolutePath = path.resolve(req.file.path);
     filePath = absolutePath;
@@ -1593,7 +1619,7 @@ const importProductsFromCSV = async (req, res) => {
     const rawRows = [];
     await new Promise((resolve, reject) => {
       const stream = fs.createReadStream(filePath)
-        .pipe(csv({ mapHeaders: ({ header }) => header.trim() }));
+        .pipe(csv({ mapHeaders: ({ header }) => normalizeCsvHeader(header) }));
       
       stream.on("data", (row) => rawRows.push(row));
       stream.on("end", resolve);
@@ -2135,12 +2161,20 @@ async function validateImportCsvProductGroupPreview(productName, productRows, op
     variantErrors.push(...field.errors);
     variantWarnings.push(...field.warnings);
 
+    const imageUrls = String(row.images || "")
+      .split(",")
+      .map((url) => url.trim())
+      .filter(Boolean);
+
     const blockedByProduct = productErrors.length > 0;
     const isValid = !blockedByProduct && variantErrors.length === 0;
 
     variants.push({
       rowNumber: row.rowNumber,
       productCode: productCode || 'N/A',
+      quantity: Number(row.quantity) || 0,
+      hasImages: imageUrls.length > 0,
+      imageCount: imageUrls.length,
       errors: variantErrors,
       warnings: variantWarnings,
       isValid
@@ -2198,6 +2232,7 @@ const previewImportProductsFromCSV = async (req, res) => {
         message: 'CSV file is required'
       });
     }
+    if (rejectNonCsvSpreadsheet(req.file, res)) return;
 
     filePath = path.resolve(req.file.path);
     if (!fs.existsSync(filePath)) {
@@ -2207,7 +2242,7 @@ const previewImportProductsFromCSV = async (req, res) => {
     const rawRows = [];
     await new Promise((resolve, reject) => {
       fs.createReadStream(filePath)
-        .pipe(csv({ mapHeaders: ({ header }) => header.trim() }))
+        .pipe(csv({ mapHeaders: ({ header }) => normalizeCsvHeader(header) }))
         .on('data', (row) => rawRows.push(row))
         .on('end', resolve)
         .on('error', reject);
@@ -2278,7 +2313,9 @@ const previewImportProductsFromCSV = async (req, res) => {
         ...preview,
         variantCount: preview.variants.length,
         validVariants: preview.variants.filter((v) => v.isValid).length,
-        invalidVariants: preview.variants.filter((v) => !v.isValid).length
+        invalidVariants: preview.variants.filter((v) => !v.isValid).length,
+        totalQuantity: preview.variants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0),
+        hasImages: preview.variants.some((v) => v.hasImages)
       });
       if (preview.hasErrors) invalidProducts++;
       else validProducts++;
@@ -3153,7 +3190,13 @@ const downloadErrorReport = async (req, res) => {
     const { fileName } = req.params;
     
     // ✅ Security: Allow both types of error reports
-    if (!fileName || !fileName.endsWith('.csv')) {
+    if (
+      !fileName ||
+      !fileName.endsWith('.csv') ||
+      fileName.includes('..') ||
+      fileName.includes('/') ||
+      fileName.includes('\\')
+    ) {
       return res.status(400).json({
         success: false,
         message: "Invalid file format. Only CSV files allowed."
@@ -3396,6 +3439,37 @@ const bulkUploadNewProductsWithImages = async (req, res) => {
         message: "CSV file and images ZIP are required"
       });
     }
+    if (req.files.csvFile[0].size > 10 * 1024 * 1024) {
+      if (req.files.csvFile[0].path && fs.existsSync(req.files.csvFile[0].path)) {
+        try { fs.unlinkSync(req.files.csvFile[0].path); } catch (_) {}
+      }
+      if (req.files.imagesZip[0].path && fs.existsSync(req.files.imagesZip[0].path)) {
+        try { fs.unlinkSync(req.files.imagesZip[0].path); } catch (_) {}
+      }
+      return res.status(422).json({
+        success: false,
+        message: "CSV file must be 10 MB or smaller."
+      });
+    }
+    if (req.files.imagesZip[0].size > 500 * 1024 * 1024) {
+      if (req.files.csvFile[0].path && fs.existsSync(req.files.csvFile[0].path)) {
+        try { fs.unlinkSync(req.files.csvFile[0].path); } catch (_) {}
+      }
+      if (req.files.imagesZip[0].path && fs.existsSync(req.files.imagesZip[0].path)) {
+        try { fs.unlinkSync(req.files.imagesZip[0].path); } catch (_) {}
+      }
+      return res.status(422).json({
+        success: false,
+        message: "ZIP file must be 500 MB or smaller."
+      });
+    }
+    if (rejectNonCsvSpreadsheet(req.files.csvFile[0], res)) {
+      const zipFile = req.files.imagesZip?.[0];
+      if (zipFile?.path && fs.existsSync(zipFile.path)) {
+        try { fs.unlinkSync(zipFile.path); } catch (_) {}
+      }
+      return;
+    }
 
     csvPath = req.files.csvFile[0].path;
     zipPath = req.files.imagesZip[0].path;
@@ -3424,7 +3498,7 @@ const bulkUploadNewProductsWithImages = async (req, res) => {
     const rawRows = [];
     await new Promise((resolve, reject) => {
       fs.createReadStream(csvPath)
-        .pipe(csv({ mapHeaders: ({ header }) => header.trim() }))
+        .pipe(csv({ mapHeaders: ({ header }) => normalizeCsvHeader(header) }))
         .on("data", (data) => {
           rawRows.push(data);
         })
@@ -4043,6 +4117,8 @@ const previewBulkUpload = async (req, res) => {
         message: "CSV file is required for preview"
       });
     }
+    const previewCsvFile = req.file || req.files?.csvFile?.[0];
+    if (rejectNonCsvSpreadsheet(previewCsvFile, res)) return;
 
     console.log(`📁 Preview - CSV: ${csvPath}`);
     if (hasZip) {
@@ -4079,7 +4155,7 @@ const previewBulkUpload = async (req, res) => {
     const rawRows = [];
     await new Promise((resolve, reject) => {
       const stream = fs.createReadStream(csvPath)
-        .pipe(csv({ mapHeaders: ({ header }) => header.trim() }));
+        .pipe(csv({ mapHeaders: ({ header }) => normalizeCsvHeader(header) }));
       
       stream.on("data", (row) => {
         rawRows.push(row);
@@ -4091,6 +4167,15 @@ const previewBulkUpload = async (req, res) => {
     const { rows, skippedBlankRows } = finalizeParsedBulkImportRows(rawRows);
 
     if (!rows.length) {
+      if (csvPath && fs.existsSync(csvPath)) {
+        try { fs.unlinkSync(csvPath); } catch (_) {}
+      }
+      if (zipPath && fs.existsSync(zipPath)) {
+        try { fs.unlinkSync(zipPath); } catch (_) {}
+      }
+      if (extractPath && fs.existsSync(extractPath)) {
+        try { fs.rmSync(extractPath, { recursive: true, force: true }); } catch (_) {}
+      }
       return res.status(422).json({
         success: false,
         message: skippedBlankRows
@@ -4112,6 +4197,15 @@ const previewBulkUpload = async (req, res) => {
     const missingColumns = requiredColumns.filter(col => !firstRow.hasOwnProperty(col));
     
     if (missingColumns.length > 0) {
+      if (csvPath && fs.existsSync(csvPath)) {
+        try { fs.unlinkSync(csvPath); } catch (_) {}
+      }
+      if (zipPath && fs.existsSync(zipPath)) {
+        try { fs.unlinkSync(zipPath); } catch (_) {}
+      }
+      if (extractPath && fs.existsSync(extractPath)) {
+        try { fs.rmSync(extractPath, { recursive: true, force: true }); } catch (_) {}
+      }
       return res.status(422).json({
         success: false,
         message: `Missing required columns: ${missingColumns.join(', ')}`,
@@ -4123,7 +4217,18 @@ const previewBulkUpload = async (req, res) => {
     // =============================================
     // STEP 5: Group rows by productCode BASE (name may be shared across products)
     // =============================================
-    const { productMap } = groupBulkImportRowsByCodeBase(rows);
+    const { productMap, skipped: skippedPreviewRows } = groupBulkImportRowsByCodeBase(rows);
+    for (const item of skippedPreviewRows) {
+      const row = item.row || {};
+      productMap.set(`__missing_name_${row.rowNumber ?? productMap.size}`, {
+        name: "Unknown",
+        base: `__missing_name_${row.rowNumber ?? productMap.size}`,
+        rows: [row],
+        nameConflict: false,
+        conflictNames: ["Unknown"],
+        _skipReason: item.reason,
+      });
+    }
 
     // =============================================
     // STEP 6: Validate each product and variant
@@ -4138,6 +4243,9 @@ const previewBulkUpload = async (req, res) => {
     for (const [_, productData] of productMap) {
       const { name: productName, rows: productRows } = productData;
       const productErrors = [];
+      if (productData._skipReason) {
+        productErrors.push(productData._skipReason);
+      }
       try {
         assertBulkGroupSharedProductName(
           productData,
@@ -4357,7 +4465,7 @@ const previewBulkUpload = async (req, res) => {
       let categoryValid = true;
       let categoryWarning = null;
       const categoryDoc = await Category.findOne({ 
-        name: { $regex: new RegExp(`^${productRows[0].category}$`, 'i') }
+        name: { $regex: new RegExp(`^${escapeRegex(String(productRows[0].category || '').trim())}$`, 'i') }
       });
       if (!categoryDoc) {
         categoryValid = false;

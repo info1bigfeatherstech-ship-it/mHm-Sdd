@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');  // ✅ ADD THIS - Required for file system operations
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_BULK_ZIP_BYTES = 500 * 1024 * 1024;
 /** Category banner + card uploads (admin / product_manager). */
 const MAX_CATEGORY_IMAGE_BYTES = 20 * 1024 * 1024;
 const RETURN_PROOF_MAX_BYTES = 60 * 1024 * 1024;
@@ -83,14 +84,21 @@ const csvStorage = multer.diskStorage({
   }
 });
 
+const fileExtension = (file) => path.extname(String(file?.originalname || '')).toLowerCase();
+
 const csvFileFilter = (req, file, cb) => {
   const allowedMimes = [
     'text/csv',
+    'application/csv',
+    'text/plain',
     'application/vnd.ms-excel',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/octet-stream'
   ];
+  const ext = fileExtension(file);
+  const allowedExt = ext === '.csv' || ext === '.xls' || ext === '.xlsx';
 
-  if (allowedMimes.includes(file.mimetype)) {
+  if (allowedMimes.includes(file.mimetype) || allowedExt) {
     cb(null, true);
   } else {
     cb(new Error('Only CSV or Excel files are allowed'), false);
@@ -112,19 +120,33 @@ const uploadCSVFile = csvUpload.single('csvFile');
 const uploadBulkNewProductFiles = multer({
   storage: csvStorage,
   fileFilter: (req, file, cb) => {
-    if (
-      file.mimetype === "application/zip" ||
-      file.mimetype === "application/x-zip-compressed" ||
-      file.mimetype === "text/csv" ||
-      file.mimetype === "application/vnd.ms-excel"
-    ) {
+    const ext = fileExtension(file);
+    const isZip =
+      file.fieldname === "imagesZip" &&
+      (ext === ".zip" ||
+        file.mimetype === "application/zip" ||
+        file.mimetype === "application/x-zip-compressed" ||
+        file.mimetype === "application/octet-stream");
+    const isCsv =
+      file.fieldname === "csvFile" &&
+      (ext === ".csv" ||
+        ext === ".xls" ||
+        ext === ".xlsx" ||
+        file.mimetype === "text/csv" ||
+        file.mimetype === "application/csv" ||
+        file.mimetype === "text/plain" ||
+        file.mimetype === "application/vnd.ms-excel" ||
+        file.mimetype === "application/octet-stream");
+
+    if (isZip || isCsv) {
       cb(null, true);
     } else {
       cb(new Error("Only CSV and ZIP files allowed"), false);
     }
   },
   limits: {
-    fileSize: 80 * 1024 * 1024,
+    // ZIP may be up to 500 MB. CSV is still rejected above 10 MB in the controller.
+    fileSize: MAX_BULK_ZIP_BYTES,
     files: 2
   }
 }).fields([
