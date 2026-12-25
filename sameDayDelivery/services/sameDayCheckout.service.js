@@ -23,6 +23,10 @@ const {
   normalizePincode,
   isValidPincode,
 } = require('../utils/sameDayDeliveryMode');
+const {
+  findRetryableUnpaidOnlineCheckout,
+  pendingOnlineCheckoutPayload,
+} = require('../../utils/pendingOnlineCheckout');
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
 
@@ -201,8 +205,26 @@ async function confirmSameDayCheckout({ userId, storefront, quoteId }) {
     throw createSddHttpError(400, 'INVALID_QUOTE_ID', 'Valid quoteId is required', 'quoteId');
   }
 
-  const quote = await CheckoutQuote.findOne({ _id: quoteId, userId, status: 'active' });
+  const quote = await CheckoutQuote.findOne({ _id: quoteId, userId });
   if (!quote) {
+    throw createSddHttpError(404, 'QUOTE_NOT_FOUND', 'Quote not found or inactive', 'quoteId');
+  }
+  if (quote.status === 'consumed') {
+    const pendingCheckout = await findRetryableUnpaidOnlineCheckout(userId, { quoteId: String(quote._id) });
+    if (pendingCheckout) {
+      const pending = pendingOnlineCheckoutPayload(pendingCheckout);
+      const err = createSddHttpError(
+        409,
+        'PENDING_ONLINE_CHECKOUT',
+        'Payment is still pending for this checkout. Complete payment to continue.',
+        'quoteId'
+      );
+      err.details = pending;
+      throw err;
+    }
+    throw createSddHttpError(404, 'QUOTE_NOT_FOUND', 'Quote not found or inactive', 'quoteId');
+  }
+  if (quote.status !== 'active' && quote.status !== 'confirmed') {
     throw createSddHttpError(404, 'QUOTE_NOT_FOUND', 'Quote not found or inactive', 'quoteId');
   }
   if (String(quote.deliveryMode || '') !== 'same_day') {

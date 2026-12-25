@@ -36,11 +36,20 @@ const { findCartForStorefront } = require('../services/cartStorefront.service');
 const { addressBelongsToStorefront } = require('../utils/customerStorefrontScope');
 const paymentHoldExpiryService = require('../services/paymentHoldExpiry.service');
 const {
+    findRetryableUnpaidOnlineCheckout
+} = require('../utils/pendingOnlineCheckout');
+const {
     isCustomerVisibleOrder,
+    customerVisibleOrderMongoMatch,
     attachCustomerCheckoutState,
     buildCustomerCheckoutState
 } = require('../utils/customerOrderVisibility');
 const { attachCustomerOrderPaymentDisplay } = require('../utils/customerOrderPaymentDisplay');
+const {
+    mapCustomerOrderStatus,
+    sanitizeCustomerOrderForApi,
+    sanitizeCustomerTrackingForApi
+} = require('../utils/customerOrderStatus');
 const checkoutSettingsService = require('../services/checkoutSettings.service');
 const { buildGstInvoiceViewModel } = require('../utils/gstInvoice');
 const {
@@ -933,7 +942,7 @@ function buildOrderResponsePayload(order, {
             subtotal: order.subtotal,
             tax: order.tax,
             discount: discount ?? order.discount ?? 0,
-            orderStatus: order.orderStatus,
+            orderStatus: mapCustomerOrderStatus(order.orderStatus),
             paymentStatus: order.paymentStatus,
             balanceDueInr: order.balanceDueInr,
             onlinePaymentMode: splitMode || order.paymentInfo?.splitMode || 'full',
@@ -1096,6 +1105,15 @@ exports.createOrder = async (req, res) => {
 
         const userId = req.userId;
         const storefront = req.storefront || 'ecomm';
+        const openPendingCheckoutEarly = await findRetryableUnpaidOnlineCheckout(userId);
+        if (openPendingCheckoutEarly) {
+            throw createCheckoutFlowError({
+                statusCode: 409,
+                code: 'PENDING_ONLINE_CHECKOUT',
+                message: 'An unpaid order is already waiting for payment. Complete that payment before placing a new order.',
+                details: { orderId: openPendingCheckoutEarly.orderId }
+            });
+        }
         const finalUserType = storefront === 'wholesale' ? 'wholesaler' : 'normal';
         const normalizedPaymentMethod = normalizePaymentMethod(paymentMethod);
         if (!normalizedPaymentMethod) {
@@ -1267,9 +1285,34 @@ exports.createOrder = async (req, res) => {
                 message: 'Checkout quote not found'
             });
         }
+        if (quote.status === 'consumed') {
+            const pendingForQuote = await findRetryableUnpaidOnlineCheckout(userId, {
+                quoteId: String(quote._id)
+            });
+            if (pendingForQuote) {
+                throw createCheckoutFlowError({
+                    statusCode: 409,
+                    code: 'PENDING_ONLINE_CHECKOUT',
+                    message: 'Payment is still pending for this checkout. Complete payment to continue.',
+                    details: { orderId: pendingForQuote.orderId }
+                });
+            }
+            throw createQuoteStaleError('quote_consumed', {
+                message: 'This checkout quote was already used. Refresh checkout to continue.'
+            });
+        }
         if (quote.status !== 'confirmed') {
             throw createQuoteStaleError('quote_not_confirmed', {
                 message: 'Checkout quote is not confirmed. Please confirm quote before placing order.'
+            });
+        }
+        const openPendingCheckout = await findRetryableUnpaidOnlineCheckout(userId);
+        if (openPendingCheckout) {
+            throw createCheckoutFlowError({
+                statusCode: 409,
+                code: 'PENDING_ONLINE_CHECKOUT',
+                message: 'An unpaid order is already waiting for payment. Complete that payment before placing a new order.',
+                details: { orderId: openPendingCheckout.orderId }
             });
         }
         if (quote.quoteExpiresAt.getTime() <= Date.now()) {
@@ -1962,7 +2005,7 @@ exports.verifyPayment = async (req, res) => {
                 message: 'Payment already verified',
                 order: {
                     orderId: order.orderId,
-                    orderStatus: order.orderStatus,
+                    orderStatus: mapCustomerOrderStatus(order.orderStatus),
                     paymentStatus: order.paymentStatus,
                     balanceDueInr: order.balanceDueInr
                 }
@@ -1991,7 +2034,7 @@ exports.verifyPayment = async (req, res) => {
                 message: 'Payment verified successfully',
                 order: {
                     orderId: order.orderId,
-                    orderStatus: order.orderStatus,
+                    orderStatus: mapCustomerOrderStatus(order.orderStatus),
                     paymentStatus: order.paymentStatus
                 }
             });
@@ -2012,7 +2055,7 @@ exports.verifyPayment = async (req, res) => {
                 message: 'Payment already verified',
                 order: {
                     orderId: order.orderId,
-                    orderStatus: order.orderStatus,
+                    orderStatus: mapCustomerOrderStatus(order.orderStatus),
                     paymentStatus: order.paymentStatus,
                     balanceDueInr: order.balanceDueInr
                 }
@@ -2131,7 +2174,7 @@ exports.verifyPayment = async (req, res) => {
             message: 'Payment verified successfully',
             order: {
                 orderId: order.orderId,
-                orderStatus: order.orderStatus,
+                orderStatus: mapCustomerOrderStatus(order.orderStatus),
                 paymentStatus: order.paymentStatus,
                 balanceDueInr: order.balanceDueInr
             }
@@ -3128,6 +3171,7 @@ exports.getOrder = async (req, res) => {
         if (!isOrderStaff) {
             attachCustomerCheckoutState(transformedOrder);
             attachCustomerOrderPaymentDisplay(transformedOrder);
+            sanitizeCustomerOrderForApi(transformedOrder);
         }
 
         const payload = {
@@ -3152,27 +3196,96 @@ exports.getOrder = async (req, res) => {
         });
     }
 };
+function customerListThumbnailUrl(image) {
+    if (!image) return null;
+    if (typeof image === 'string') return image;
+    if (typeof image === 'object') return image.url || image.secure_url || null;
+    return null;
+}
+
+function mapCustomerOrderListItems(order) {
+    return (Array.isArray(order?.items) ? order.items : []).map((item) => {
+        const product = item?.productId && typeof item.productId === 'object' ? item.productId : null;
+        const variant = Array.isArray(product?.variants)
+            ? product.variants.find((v) => String(v._id) === String(item.variantId)) || null
+            : null;
+        const thumbnailUrl = customerListThumbnailUrl(
+            Array.isArray(variant?.images) ? variant.images[0] : null
+        );
+        const productName = product?.name || item?.name || 'Product';
+
+        return {
+            productId: product
+                ? {
+                    _id: product._id,
+                    name: productName,
+                    slug: product.slug || null
+                }
+                : item.productId || null,
+            variantId: item.variantId || null,
+            productCode: item.productCode || variant?.productCode || null,
+            sku: variant?.sku || item.sku || null,
+            quantity: Number(item.quantity) || 1,
+            priceSnapshot: item.priceSnapshot || null,
+            thumbnailUrl,
+            name: productName,
+            image: thumbnailUrl
+        };
+    });
+}
+
 // ========== GET USER ORDERS ==========
 exports.getUserOrders = async (req, res) => {
     try {
-        const orders = await Order.find({ userId: req.userId })
-            .sort({ createdAt: -1 })
-            .select(
-                'orderId totalAmount orderStatus paymentStatus createdAt deliveryCharges tax subtotal paymentHoldExpiresAt balanceDueInr amountPaidInr paymentInfo customerFacingNotes fulfillmentMode returnInfo refundHistory'
-            );
+        const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(String(req.query.limit || '20'), 10) || 20));
+        const skip = (page - 1) * limit;
+        const match = {
+            userId: req.userId,
+            ...customerVisibleOrderMongoMatch()
+        };
+
+        const [orders, total] = await Promise.all([
+            Order.find(match)
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .select(
+                    'orderId totalAmount orderStatus paymentStatus createdAt deliveryCharges tax subtotal paymentHoldExpiresAt balanceDueInr amountPaidInr paymentInfo customerFacingNotes fulfillmentMode returnInfo refundHistory items'
+                )
+                .populate('items.productId', 'name slug variants')
+                .lean(),
+            Order.countDocuments(match)
+        ]);
+
         const normalizedOrders = orders
-            .map((doc) => {
-                const plain = doc.toObject();
+            .map((plain) => {
                 normalizeTerminalUnpaidFinancials(plain);
+                plain.items = mapCustomerOrderListItems(plain);
                 return plain;
             })
             .filter((plain) => isCustomerVisibleOrder(plain))
-            .map((plain) => attachCustomerOrderPaymentDisplay(attachCustomerCheckoutState(plain)));
+            .map((plain) =>
+                sanitizeCustomerOrderForApi(
+                    attachCustomerOrderPaymentDisplay(attachCustomerCheckoutState(plain))
+                )
+            );
+
+        const totalPages = Math.ceil(total / limit) || 0;
 
         return res.json({
             success: true,
             count: normalizedOrders.length,
-            orders: normalizedOrders
+            total,
+            orders: normalizedOrders,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages,
+                hasNextPage: page < totalPages,
+                hasPrevPage: page > 1
+            }
         });
 
     } catch (error) {
@@ -3483,6 +3596,7 @@ exports.generateInvoice = async (req, res) => {
             );
         }
 
+        const customerInvoice = !isOrderStaffRequest(req);
         const invoice = {
             invoiceNumber: `INV-${order.orderId}`,
             orderId: order.orderId,
@@ -3500,7 +3614,9 @@ exports.generateInvoice = async (req, res) => {
             total: order.totalAmount,
             paymentMethod: order.paymentInfo?.method,
             paymentStatus: order.paymentStatus,
-            orderStatus: order.orderStatus
+            orderStatus: customerInvoice
+                ? mapCustomerOrderStatus(order.orderStatus)
+                : order.orderStatus
         };
 
         return res.json({
@@ -3847,26 +3963,15 @@ exports.trackOrder = async (req, res) => {
         if (isOrderStaffRequest(req)) {
             const { buildShipmentOpsView } = require('../services/shipmentOps');
             tracking.shipmentOps = buildShipmentOpsView(orderDoc, { source: 'track_order' });
-        } else {
-            const { buildCustomerTrackingExtras } = require('../utils/customerTrackingDisplay');
-            const hasAwb = Boolean(
-                tracking.trackingNumber ||
-                    orderDoc.shipmentInfo?.awbCode ||
-                    orderDoc.shipmentInfo?.trackingNumber
-            );
-            const customerExtras = buildCustomerTrackingExtras({
-                orderDoc,
-                liveEvents: liveTracking?.events,
-                hasAwb
+            return res.json({
+                success: true,
+                tracking
             });
-            tracking.simpleTimeline = fallbackTimeline;
-            tracking.courierTimeline = customerExtras.courierTimeline;
-            tracking.statusSummary = customerExtras.statusSummary;
         }
 
         return res.json({
             success: true,
-            tracking
+            tracking: sanitizeCustomerTrackingForApi(tracking, orderDoc.orderStatus)
         });
 
     } catch (error) {

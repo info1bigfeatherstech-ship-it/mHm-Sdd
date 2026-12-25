@@ -559,8 +559,7 @@ app.use('/api/oos-inquiries', limiters.sensitive);
 app.use('/api/gift-enquiries', limiters.sensitive);
 app.use('/api/support-tickets', limiters.sensitive);
 
-// Orders: dedicated bucket (the `sensitive` cap blocked normal My Orders flow).
-app.use('/api/orders', limiters.orders);
+// Order rate limits are applied per-route after verifyToken so buckets are per user.
 app.use('/api/admin', limiters.admin);
 
 // ============================================================================

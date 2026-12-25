@@ -43,6 +43,10 @@ const {
 const { parseDeliveryMode } = require('../sameDayDelivery/utils/sameDayDeliveryMode');
 const sameDayPublic = require('../sameDayDelivery/controllers/sameDayDelivery.public.controller');
 const logger = require('../utils/logger');
+const {
+  findRetryableUnpaidOnlineCheckout,
+  pendingOnlineCheckoutPayload
+} = require('../utils/pendingOnlineCheckout');
 
 const QUOTE_TTL_MS = 15 * 60 * 1000;
 
@@ -719,8 +723,25 @@ exports.confirmCheckout = async (req, res) => {
       throw policyErr;
     }
 
-    const quote = await CheckoutQuote.findOne({ _id: quoteId, userId, status: 'active' });
+    const quote = await CheckoutQuote.findOne({ _id: quoteId, userId });
     if (!quote) {
+      return respondCheckoutInputError(res, 404, 'QUOTE_NOT_FOUND', 'Quote not found or inactive');
+    }
+    if (quote.status === 'consumed') {
+      const pendingCheckout = await findRetryableUnpaidOnlineCheckout(userId, { quoteId: String(quote._id) });
+      if (pendingCheckout) {
+        const pending = pendingOnlineCheckoutPayload(pendingCheckout);
+        return respondCheckoutInputError(
+          res,
+          409,
+          'PENDING_ONLINE_CHECKOUT',
+          'Payment is still pending for this checkout. Complete payment to continue.',
+          pending
+        );
+      }
+      return respondCheckoutInputError(res, 404, 'QUOTE_NOT_FOUND', 'Quote not found or inactive');
+    }
+    if (quote.status !== 'active' && quote.status !== 'confirmed') {
       return respondCheckoutInputError(res, 404, 'QUOTE_NOT_FOUND', 'Quote not found or inactive');
     }
     if (String(quote.deliveryMode || '') === 'same_day') {
