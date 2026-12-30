@@ -46,7 +46,7 @@ const {
 } = require('../utils/customerOrderVisibility');
 const { attachCustomerOrderPaymentDisplay } = require('../utils/customerOrderPaymentDisplay');
 const {
-    mapCustomerOrderStatus,
+    mapCustomerFacingOrderStatus,
     sanitizeCustomerOrderForApi,
     sanitizeCustomerTrackingForApi
 } = require('../utils/customerOrderStatus');
@@ -942,7 +942,7 @@ function buildOrderResponsePayload(order, {
             subtotal: order.subtotal,
             tax: order.tax,
             discount: discount ?? order.discount ?? 0,
-            orderStatus: mapCustomerOrderStatus(order.orderStatus),
+            orderStatus: mapCustomerFacingOrderStatus(order.orderStatus, order.fulfillmentMode),
             paymentStatus: order.paymentStatus,
             balanceDueInr: order.balanceDueInr,
             onlinePaymentMode: splitMode || order.paymentInfo?.splitMode || 'full',
@@ -2005,7 +2005,7 @@ exports.verifyPayment = async (req, res) => {
                 message: 'Payment already verified',
                 order: {
                     orderId: order.orderId,
-                    orderStatus: mapCustomerOrderStatus(order.orderStatus),
+                    orderStatus: mapCustomerFacingOrderStatus(order.orderStatus, order.fulfillmentMode),
                     paymentStatus: order.paymentStatus,
                     balanceDueInr: order.balanceDueInr
                 }
@@ -2034,7 +2034,7 @@ exports.verifyPayment = async (req, res) => {
                 message: 'Payment verified successfully',
                 order: {
                     orderId: order.orderId,
-                    orderStatus: mapCustomerOrderStatus(order.orderStatus),
+                    orderStatus: mapCustomerFacingOrderStatus(order.orderStatus, order.fulfillmentMode),
                     paymentStatus: order.paymentStatus
                 }
             });
@@ -2055,7 +2055,7 @@ exports.verifyPayment = async (req, res) => {
                 message: 'Payment already verified',
                 order: {
                     orderId: order.orderId,
-                    orderStatus: mapCustomerOrderStatus(order.orderStatus),
+                    orderStatus: mapCustomerFacingOrderStatus(order.orderStatus, order.fulfillmentMode),
                     paymentStatus: order.paymentStatus,
                     balanceDueInr: order.balanceDueInr
                 }
@@ -2174,7 +2174,7 @@ exports.verifyPayment = async (req, res) => {
             message: 'Payment verified successfully',
             order: {
                 orderId: order.orderId,
-                orderStatus: mapCustomerOrderStatus(order.orderStatus),
+                orderStatus: mapCustomerFacingOrderStatus(order.orderStatus, order.fulfillmentMode),
                 paymentStatus: order.paymentStatus,
                 balanceDueInr: order.balanceDueInr
             }
@@ -3615,7 +3615,7 @@ exports.generateInvoice = async (req, res) => {
             paymentMethod: order.paymentInfo?.method,
             paymentStatus: order.paymentStatus,
             orderStatus: customerInvoice
-                ? mapCustomerOrderStatus(order.orderStatus)
+                ? mapCustomerFacingOrderStatus(order.orderStatus, order.fulfillmentMode)
                 : order.orderStatus
         };
 
@@ -3871,9 +3871,11 @@ exports.trackOrder = async (req, res) => {
         let liveTracking = null;
         let trackingSource = 'internal';
         const provider = resolveOrderShippingProvider(orderDoc);
+        const sameDayOrder = isSameDayOrder(orderDoc);
 
+        // Same-day is warehouse + local rider. Never call Shiprocket/Shipmozo live tracking.
         // ——— Shipmozo: panel hydrate + track reconcile (Shiprocket parity) ———
-        if (provider === SHIPPING_PROVIDERS.SHIPMOZO) {
+        if (!sameDayOrder && provider === SHIPPING_PROVIDERS.SHIPMOZO) {
             const { syncShipmentFromShipmozo, hasShipmozoSyncReference } = require('../services/shipmozoPanelSync.service');
             if (hasShipmozoSyncReference(orderDoc.shipmentInfo)) {
                 const syncResult = await syncShipmentFromShipmozo(orderDoc, {
@@ -3907,7 +3909,7 @@ exports.trackOrder = async (req, res) => {
                     trackingSource = 'shipmozo';
                 }
             }
-        } else if (awbCode || shipmentId || orderDoc.shipmentInfo?.shiprocketOrderId) {
+        } else if (!sameDayOrder && (awbCode || shipmentId || orderDoc.shipmentInfo?.shiprocketOrderId)) {
             const { reconcileOrderFromShiprocket } = require('../services/shiprocketReconcile.service');
             const reconcileResult = await reconcileOrderFromShiprocket(orderDoc, {
                 source: isOrderStaffRequest(req) ? 'admin_track_order' : 'track_order',
@@ -3971,7 +3973,11 @@ exports.trackOrder = async (req, res) => {
 
         return res.json({
             success: true,
-            tracking: sanitizeCustomerTrackingForApi(tracking, orderDoc.orderStatus)
+            tracking: sanitizeCustomerTrackingForApi(
+                tracking,
+                orderDoc.orderStatus,
+                orderDoc.fulfillmentMode
+            )
         });
 
     } catch (error) {

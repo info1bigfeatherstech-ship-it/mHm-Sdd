@@ -4,6 +4,9 @@
  * Customer-facing order status only.
  * Internal fulfillment values stay in DB/admin. Storefront APIs must emit
  * these public labels and nothing more specific.
+ *
+ * Standard / courier orders keep the 5-step courier journey.
+ * Same-day orders use a separate mapper: last public status is Shipped.
  */
 
 const CUSTOMER_ORDER_STATUS = Object.freeze({
@@ -15,7 +18,15 @@ const CUSTOMER_ORDER_STATUS = Object.freeze({
   CANCELLED: 'Cancelled',
 });
 
+const CUSTOMER_SAME_DAY_ORDER_STATUS = Object.freeze({
+  PENDING: 'Pending',
+  CONFIRMED: 'Confirmed',
+  SHIPPED: 'Shipped',
+  CANCELLED: 'Cancelled',
+});
+
 const PUBLIC_STATUS_SET = new Set(Object.values(CUSTOMER_ORDER_STATUS));
+const SAME_DAY_PUBLIC_STATUS_SET = new Set(Object.values(CUSTOMER_SAME_DAY_ORDER_STATUS));
 
 function normalizeStatusKey(value) {
   return String(value || '')
@@ -25,8 +36,15 @@ function normalizeStatusKey(value) {
     .replace(/\s+/g, ' ');
 }
 
+function isSameDayFulfillmentMode(fulfillmentMode) {
+  return String(fulfillmentMode || '')
+    .trim()
+    .toLowerCase() === 'same_day';
+}
+
 /**
  * Map any internal or already-public status onto one customer label.
+ * Standard / courier only. Same-day orders must use mapCustomerFacingOrderStatus.
  * @param {unknown} rawStatus
  * @returns {string}
  */
@@ -65,6 +83,57 @@ function mapCustomerOrderStatus(rawStatus) {
   return CUSTOMER_ORDER_STATUS.PENDING;
 }
 
+/**
+ * Same-day customer labels. Courier in-transit / OFD / delivered never appear;
+ * shipped is the last successful status.
+ * @param {unknown} rawStatus
+ * @returns {string}
+ */
+function mapCustomerSameDayOrderStatus(rawStatus) {
+  const original = String(rawStatus || '').trim();
+  const key = normalizeStatusKey(rawStatus);
+
+  if (!key) return CUSTOMER_SAME_DAY_ORDER_STATUS.PENDING;
+  if (SAME_DAY_PUBLIC_STATUS_SET.has(original)) {
+    return original;
+  }
+
+  if (key === 'cancelled' || key === 'canceled' || key === 'rto' || key === 'payment failed') {
+    return CUSTOMER_SAME_DAY_ORDER_STATUS.CANCELLED;
+  }
+  if (key === 'confirmed' || key === 'processing') {
+    return CUSTOMER_SAME_DAY_ORDER_STATUS.CONFIRMED;
+  }
+  if (
+    key === 'shipped' ||
+    key === 'in transit' ||
+    key === 'out for delivery' ||
+    key === 'ofd' ||
+    key === 'delivered' ||
+    key === 'pickup exception' ||
+    key.includes('transit')
+  ) {
+    return CUSTOMER_SAME_DAY_ORDER_STATUS.SHIPPED;
+  }
+  if (key === 'pending' || key === 'payment pending') {
+    return CUSTOMER_SAME_DAY_ORDER_STATUS.PENDING;
+  }
+
+  return CUSTOMER_SAME_DAY_ORDER_STATUS.PENDING;
+}
+
+/**
+ * @param {unknown} rawStatus
+ * @param {unknown} fulfillmentMode
+ * @returns {string}
+ */
+function mapCustomerFacingOrderStatus(rawStatus, fulfillmentMode) {
+  if (isSameDayFulfillmentMode(fulfillmentMode)) {
+    return mapCustomerSameDayOrderStatus(rawStatus);
+  }
+  return mapCustomerOrderStatus(rawStatus);
+}
+
 function customerStatusStep(publicStatus) {
   switch (publicStatus) {
     case CUSTOMER_ORDER_STATUS.CONFIRMED:
@@ -76,6 +145,19 @@ function customerStatusStep(publicStatus) {
     case CUSTOMER_ORDER_STATUS.DELIVERED:
       return 5;
     case CUSTOMER_ORDER_STATUS.CANCELLED:
+      return 0;
+    default:
+      return 1;
+  }
+}
+
+function customerSameDayStatusStep(publicStatus) {
+  switch (publicStatus) {
+    case CUSTOMER_SAME_DAY_ORDER_STATUS.CONFIRMED:
+      return 2;
+    case CUSTOMER_SAME_DAY_ORDER_STATUS.SHIPPED:
+      return 3;
+    case CUSTOMER_SAME_DAY_ORDER_STATUS.CANCELLED:
       return 0;
     default:
       return 1;
@@ -99,6 +181,27 @@ function buildCustomerPublicTimeline(rawStatus) {
     CUSTOMER_ORDER_STATUS.DELIVERED,
   ];
   const currentStep = customerStatusStep(publicStatus);
+  return steps.map((status, index) => ({
+    status,
+    completed: index + 1 <= currentStep,
+  }));
+}
+
+function buildCustomerSameDayPublicTimeline(rawStatus) {
+  const publicStatus = mapCustomerSameDayOrderStatus(rawStatus);
+  if (publicStatus === CUSTOMER_SAME_DAY_ORDER_STATUS.CANCELLED) {
+    return [
+      { status: CUSTOMER_SAME_DAY_ORDER_STATUS.PENDING, completed: true },
+      { status: CUSTOMER_SAME_DAY_ORDER_STATUS.CANCELLED, completed: true },
+    ];
+  }
+
+  const steps = [
+    CUSTOMER_SAME_DAY_ORDER_STATUS.PENDING,
+    CUSTOMER_SAME_DAY_ORDER_STATUS.CONFIRMED,
+    CUSTOMER_SAME_DAY_ORDER_STATUS.SHIPPED,
+  ];
+  const currentStep = customerSameDayStatusStep(publicStatus);
   return steps.map((status, index) => ({
     status,
     completed: index + 1 <= currentStep,
@@ -140,12 +243,22 @@ function sanitizeCustomerReturnInfo(returnInfo) {
 function sanitizeCustomerOrderForApi(order) {
   if (!order || typeof order !== 'object') return order;
 
-  const publicStatus = mapCustomerOrderStatus(order.orderStatus || order.status);
+  const sameDay = isSameDayFulfillmentMode(order.fulfillmentMode);
+  const publicStatus = mapCustomerFacingOrderStatus(
+    order.orderStatus || order.status,
+    order.fulfillmentMode
+  );
   order.orderStatus = publicStatus;
   order.status = publicStatus;
   stripCustomerEtaFields(order);
 
-  if (order.shipmentInfo) {
+  if (sameDay) {
+    order.shipmentInfo = {
+      trackingNumber: null,
+      awbCode: null,
+      courier: null,
+    };
+  } else if (order.shipmentInfo) {
     order.shipmentInfo = sanitizeCustomerShipmentInfo(order.shipmentInfo);
   }
 
@@ -178,23 +291,36 @@ function sanitizeCustomerOrderForApi(order) {
  * Customer tracking payload: public status + public timeline only.
  * @param {object} tracking
  * @param {unknown} rawOrderStatus
+ * @param {unknown} [fulfillmentMode]
  */
-function sanitizeCustomerTrackingForApi(tracking, rawOrderStatus) {
-  const publicStatus = mapCustomerOrderStatus(rawOrderStatus || tracking?.currentStatus);
+function sanitizeCustomerTrackingForApi(tracking, rawOrderStatus, fulfillmentMode) {
+  const sameDay = isSameDayFulfillmentMode(fulfillmentMode);
+  const publicStatus = mapCustomerFacingOrderStatus(
+    rawOrderStatus || tracking?.currentStatus,
+    fulfillmentMode
+  );
   return {
     orderId: tracking?.orderId || null,
     currentStatus: publicStatus,
-    trackingNumber: tracking?.trackingNumber || null,
-    courier: tracking?.courier || null,
-    timeline: buildCustomerPublicTimeline(publicStatus),
+    trackingNumber: sameDay ? null : tracking?.trackingNumber || null,
+    courier: sameDay ? null : tracking?.courier || null,
+    timeline: sameDay
+      ? buildCustomerSameDayPublicTimeline(publicStatus)
+      : buildCustomerPublicTimeline(publicStatus),
   };
 }
 
 module.exports = {
   CUSTOMER_ORDER_STATUS,
+  CUSTOMER_SAME_DAY_ORDER_STATUS,
+  isSameDayFulfillmentMode,
   mapCustomerOrderStatus,
+  mapCustomerSameDayOrderStatus,
+  mapCustomerFacingOrderStatus,
   customerStatusStep,
+  customerSameDayStatusStep,
   buildCustomerPublicTimeline,
+  buildCustomerSameDayPublicTimeline,
   sanitizeCustomerOrderForApi,
   sanitizeCustomerTrackingForApi,
 };
